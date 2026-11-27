@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Writable } from "node:stream";
-import { Failure, type Data, type VideoOptions } from "./common.js";
+import { Failure, type Data, type TurnMode, type VideoOptions } from "./common.js";
 
 export const NATIVE_VERSION = "0.2.0";
 const run = promisify(execFile);
@@ -110,7 +110,8 @@ export class NativeClient {
   private exited = false;
   private closing?: Promise<void>;
   constructor(binary: string, server: string, port: number, logs: string,
-    readonly videoOptions: VideoOptions = { decode_path: "browser", decoder: "auto" }) {
+    readonly videoOptions: VideoOptions = { decode_path: "browser", decoder: "auto" },
+    turnMode: TurnMode = "auto") {
     this.child = spawn(
       binary,
       [
@@ -125,6 +126,7 @@ export class NativeClient {
         String(port),
         "--log-dir",
         logs,
+        ...(turnMode === "auto" ? [] : ["--turn-mode", turnMode]),
       ],
       {
         stdio: ["pipe", "pipe", "ignore", "pipe"],

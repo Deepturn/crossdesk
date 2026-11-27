@@ -38,9 +38,18 @@ std::string DiagnosticEvent(const MiniRtcLogRecord &message) {
     return std::string(text); // Fixed stage names, timings and native error codes.
 #endif
   if (source == "ice_transport.cpp") {
-    const auto marker = text.rfind("state_change: ");
-    if (marker != std::string_view::npos) {
-      const auto state = text.substr(marker + 14);
+    for (const std::string_view prefix : {
+             "ICE gathering done: host=", "Selected ICE path: local="}) {
+      if (text.substr(0, prefix.size()) == prefix) return std::string(text);
+    }
+    for (const auto allowed : {"Reject malformed ICE candidate signal",
+                               "Ignoring ICE candidate from another ICE generation",
+                               "Ignore candidate received after end-of-candidates"}) {
+      if (text == allowed) return std::string(text);
+    }
+    constexpr std::string_view state_prefix = "ICE state change: ";
+    if (text.substr(0, state_prefix.size()) == state_prefix) {
+      const auto state = text.substr(state_prefix.size());
       for (const auto allowed : {"disconnected", "gathering", "connecting",
                                  "connected", "ready", "failed"})
         if (state == allowed)
@@ -52,6 +61,9 @@ std::string DiagnosticEvent(const MiniRtcLogRecord &message) {
         return std::string(text);
   }
   if (source == "ice_agent.cpp") {
+    constexpr std::string_view readiness_prefix = "ICE readiness stream=";
+    if (text.substr(0, readiness_prefix.size()) == readiness_prefix)
+      return std::string(text);
     for (const auto allowed : {"DTLS handshake started, awaiting peer packets...",
                                "DTLS handshake retransmission failed",
                                "DTLS peer certificate missing",

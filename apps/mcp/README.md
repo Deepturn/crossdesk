@@ -139,6 +139,8 @@ tool_timeout_sec = 90
 
 配置路径不要使用 `~`。Windows 可使用正斜杠，例如 `C:/Program Files/nodejs/node.exe`。保留 `--panel=browser --browser-launch=host`，让 Codex 桌面版打开右侧浏览器。配置格式可参考 [Codex 官方文档](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)。
 
+自建网络需要强制中继时，在 `args` 中加上 `"--turn-mode=tcp"` 或 `"--turn-mode=udp"`，并在连接面板中填写自建信令地址。该选项指定本地控制端连接 TURN 服务器的协议，要求信令服务器提供对应的 TURN 入口。默认的 `auto` 保留自动选路。请使用同一版本构建的 MCP 和原生 CLI。
+
 ### 3. 打开 CrossDesk
 
 重启 Codex，在对话中发送：

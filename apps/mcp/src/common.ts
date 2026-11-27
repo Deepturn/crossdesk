@@ -52,6 +52,8 @@ export const panel = z.enum(["auto", "apps", "browser", "terminal", "off"]);
 export type Panel = z.infer<typeof panel>;
 export const browserLaunch = z.enum(["auto", "system", "host"]);
 export type BrowserLaunch = z.infer<typeof browserLaunch>;
+export const turnMode = z.enum(["auto", "udp", "tcp"]);
+export type TurnMode = z.infer<typeof turnMode>;
 export const videoOptions = z.strictObject({
   decode_path: z.enum(["browser", "minirtc"]).default("browser"),
   decoder: z.enum(["auto", "software"]).default("auto"),
