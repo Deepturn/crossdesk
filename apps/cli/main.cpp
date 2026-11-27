@@ -1030,14 +1030,16 @@ int Bridge(int fd, SessionOptions options, int password_fd) {
 }
 const char *help = R"(crossdesk-cli <9-digit-device-id> [--renderer auto|ansi|kitty|sixel] [--fps 1..30]
                [--display 0..63] [--control] [--server host] [--port 9099]
+               [--turn-mode auto|udp|tcp]
                [--quality low|balanced|high|ultra] [--ansi-detail quadrant|half] [--zoom 1..32|native]
                [--cell-aspect auto|0.2..2]
 crossdesk-cli view <9-digit-device-id> [options] (compatibility alias)
 crossdesk-cli doctor [--json]
-crossdesk-cli bridge --stdio [--password-fd 3] [--server host] [--port 9099]
-crossdesk-cli agent --stdio [--password-fd 3] [--video-ws] [--server host] [--port 9099]
+crossdesk-cli bridge --stdio [--password-fd 3] [--server host] [--port 9099] [--turn-mode auto|udp|tcp]
+crossdesk-cli agent --stdio [--password-fd 3] [--video-ws] [--server host] [--port 9099] [--turn-mode auto|udp|tcp]
 
 Connect by device ID: read-only and silent by default; hidden password prompt on the local terminal.
+TURN mode defaults to auto. The udp and tcp modes require a relay using that transport to the TURN server.
 Read-only: c enables control; q or Ctrl+C quits; ? shows local commands.
 Ctrl+] enters persistent local mode: c selects control on return; q quits; Esc/Ctrl+C returns.
 View keys (read-only/local): +/- zoom at mouse (= also zooms in); f restores the full desktop and resets pan.
@@ -1148,7 +1150,16 @@ int main(int argc, char **argv) {
           options.host = value;
         else if (a == "--port")
           options.port = number(value, 1, 65535);
-        else if (a == "--log-dir" && command == "agent")
+        else if (a == "--turn-mode") {
+          if (value == "auto")
+            options.turn_mode = MiniRtcTurnAutoUdpTcp;
+          else if (value == "udp")
+            options.turn_mode = MiniRtcTurnForceUdp;
+          else if (value == "tcp")
+            options.turn_mode = MiniRtcTurnForceTcp;
+          else
+            throw std::invalid_argument("TURN mode must be auto, udp, or tcp");
+        } else if (a == "--log-dir" && command == "agent")
           options.log_directory = value;
         else if (a == "--fps" && command == "view") {
           options.fps = number(value, 1, 30);

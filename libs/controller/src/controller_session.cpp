@@ -93,7 +93,7 @@ MiniRtcParams ControllerSession::Parameters() {
   p.hardware_acceleration = options_.hardware_acceleration;
   p.native_video_output = true;
   p.av1_encoding = false;
-  p.turn_mode = MiniRtcTurnAutoUdpTcp;
+  p.turn_mode = options_.turn_mode;
   p.enable_srtp = true;
   p.video_content_type = MiniRtcVideoContentType::ScreenContent;
   p.video_quality = MiniRtcVideoQualityLow;
@@ -158,7 +158,11 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
   // Never register a desktop identity or persist local credentials.
   client_id_.clear();
   InitializeControllerDiagnostics(options_.log_directory);
-  WriteControllerDiagnostic("Session registering");
+  const char *turn_policy = "auto";
+  if (options_.turn_mode == MiniRtcTurnForceTcp) turn_policy = "force_tcp";
+  if (options_.turn_mode == MiniRtcTurnForceUdp) turn_policy = "force_udp";
+  WriteControllerDiagnostic(std::string("Session registering; TURN policy: ") +
+                            turn_policy);
   auto p = Parameters();
   peer_ = MiniRtcCreatePeer(&p);
   if (!peer_) {

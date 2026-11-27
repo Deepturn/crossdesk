@@ -20,6 +20,7 @@ import {
   Failure,
   failure,
   uiConnect,
+  turnMode,
   videoOptions,
   unlockPassword,
   type Panel,
@@ -140,6 +141,7 @@ async function main() {
       "browser-launch": { type: "string" },
       "video-path": { type: "string" },
       "video-decoder": { type: "string" },
+      "turn-mode": { type: "string" },
       "config-dir": { type: "string" },
       "native-binary": { type: "string" },
       "open-panel": { type: "boolean" },
@@ -155,7 +157,7 @@ async function main() {
   }
   if (values.help || !positionals.length) {
     process.stdout.write(
-      "crossdesk-mcp serve --stdio [--panel auto|apps|browser|terminal|off] [--browser-launch auto|host|system] [--video-path browser|minirtc] [--video-decoder auto|software] [--config-dir directory]\nDefaults: --panel=auto --browser-launch=auto (Codex/DeepSeek Harness: host sidebar browser; other clients: local environment/system browser)\nExplicit host sidebar: --panel=browser --browser-launch=host\nSystem browser: --panel=browser --browser-launch=system\ncrossdesk-mcp view --view VIEW_ID [--config-dir directory] [--cell-aspect 0.5]\ncrossdesk-mcp setup [--config-dir directory]\ncrossdesk-mcp setup --open-panel --view VIEW_ID [--config-dir directory]\nDevelopment: --native-binary /absolute/path/to/crossdesk-cli\n",
+      "crossdesk-mcp serve --stdio [--panel auto|apps|browser|terminal|off] [--browser-launch auto|host|system] [--video-path browser|minirtc] [--video-decoder auto|software] [--turn-mode auto|udp|tcp] [--config-dir directory]\nDefaults: --panel=auto --browser-launch=auto (Codex/DeepSeek Harness: host sidebar browser; other clients: local environment/system browser)\nExplicit host sidebar: --panel=browser --browser-launch=host\nSystem browser: --panel=browser --browser-launch=system\ncrossdesk-mcp view --view VIEW_ID [--config-dir directory] [--cell-aspect 0.5]\ncrossdesk-mcp setup [--config-dir directory]\ncrossdesk-mcp setup --open-panel --view VIEW_ID [--config-dir directory]\nDevelopment: --native-binary /absolute/path/to/crossdesk-cli\n",
     );
     return;
   }
@@ -177,6 +179,7 @@ async function main() {
     return;
   }
   if (!values.stdio) throw new Failure("STDIO_REQUIRED");
+  const relayMode = parse(turnMode, values["turn-mode"] ?? "auto");
   const config = await store.config();
   const policy: Panel = parse(
     panel,
@@ -195,6 +198,7 @@ async function main() {
       decode_path: values["video-path"] ?? config.video.decode_path,
       decoder: values["video-decoder"] ?? config.video.decoder,
     }),
+    relayMode,
   );
   const browser = new BrowserPanel(sessions, launch);
   const terminal = new TerminalPanel(sessions);

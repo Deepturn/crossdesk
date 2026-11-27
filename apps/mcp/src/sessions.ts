@@ -11,6 +11,7 @@ import {
   unlockPassword,
   type Data,
   type Panel,
+  type TurnMode,
   type VideoOptions,
 } from "./common.js";
 import { DeviceStore, type Device } from "./store.js";
@@ -108,6 +109,7 @@ export class Sessions {
     readonly policy: Panel,
     private nativePath?: string,
     private videoOptions?: VideoOptions,
+    private turnMode: TurnMode = "auto",
   ) {}
   choose(apps: boolean, preferHostBrowser = false): View["panel"] {
     if (this.policy === "apps" && !apps) throw new Failure("PANEL_UNSUPPORTED");
@@ -545,6 +547,7 @@ export class Sessions {
         d.port,
         logs,
         this.videoOptions ?? (await this.store.config()).video,
+        this.turnMode,
       );
       const s: Session = session = {
         id: sessionId,
