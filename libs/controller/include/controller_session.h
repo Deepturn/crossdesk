@@ -124,6 +124,7 @@ private:
   void Fail(const char *reason);
   void StartPeer(bool direct);
   void FallbackToSignaling();
+  void RequestCapabilities();
   void CheckLiveness();
   void ClosePeers();
   MiniRtcParams Parameters();
@@ -158,7 +159,11 @@ private:
   bool zero_displays_ = false;
   std::string state_ = "idle", error_, device_, password_, client_id_;
   nlohmann::json remote_capabilities_ = nlohmann::json::object();
-  uint64_t remote_sequence_ = 0, capability_request_ = 0;
+  uint64_t remote_sequence_ = 0;
+  std::set<uint64_t> capability_requests_;
+  Time capability_retry_{};
+  unsigned capability_retries_ = 0;
+  std::string pending_host_info_;
   std::map<uint64_t, nlohmann::json> remote_results_;
   std::vector<uint64_t> input_requests_;
   std::string input_result_ = "applied";

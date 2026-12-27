@@ -192,7 +192,10 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
   remote_capabilities_ = json::object();
   remote_results_.clear();
   input_requests_.clear();
-  capability_request_ = 0;
+  capability_requests_.clear();
+  capability_retry_ = {};
+  capability_retries_ = 0;
+  pending_host_info_.clear();
   clipboard_ready_ = false;
   clipboard_assembler_ = {};
   displays_.clear();
@@ -269,8 +272,24 @@ void ControllerSession::FallbackToSignaling() {
   StartPeer(false);
 }
 
+void ControllerSession::RequestCapabilities() {
+  const auto id = RequestRemote("capabilities");
+  if (!id) return;
+  // Startup replies are consumed in Tick, never by TakeRemoteResult. Keep
+  // older IDs eligible even if a fresher request has already gone out.
+  ForgetRemoteRequest(id);
+  if (capability_requests_.size() == 16)
+    capability_requests_.erase(capability_requests_.begin());
+  capability_requests_.insert(id);
+}
+
 void ControllerSession::CheckLiveness() {
   const auto now = Clock::now();
+  if (!capabilities_received_ && capability_retries_ < 10 && now >= capability_retry_) {
+    ++capability_retries_;
+    capability_retry_ = now + 1s;
+    RequestCapabilities();
+  }
   if (probe_request_ && TakeRemoteResult(probe_request_)) {
     probe_request_ = 0;
     probe_deadline_ = {};
@@ -328,9 +347,9 @@ void ControllerSession::Tick() {
     Fail(state_ == "registering" ? "signaling_timeout" : "connection_timeout");
     return;
   }
-  for (auto &e : pending) {
-    if (Finished())
-      break;
+  while (!pending.empty() && !Finished()) {
+    auto e = std::move(pending.front());
+    pending.pop_front();
     if (e.kind == 0) {
       WriteControllerDiagnostic("Signal status: " + std::to_string(e.code));
       if (using_direct_) continue;
@@ -393,7 +412,12 @@ void ControllerSession::Tick() {
         mute.type = audio_capture;
         mute.a = false;
         Send(kControlStream, mute.to_json());
-        capability_request_ = RequestRemote("capabilities");
+        RequestCapabilities();
+        capability_retry_ = Clock::now() + 1s;
+        if (!pending_host_info_.empty()) {
+          pending.push_front({2, 0, std::move(pending_host_info_)});
+          pending_host_info_.clear();
+        }
       } else if (e.code == MiniRtcConnectionIncorrectPassword)
         Fail("incorrect_password");
       else if (e.code == MiniRtcConnectionNoSuchTransmissionId)
@@ -426,10 +450,17 @@ void ControllerSession::Tick() {
         if (!text.empty()) found->second = {{"ok", true},
             {"result", {{"text", text.substr(clip::kHeaderBytes)}}}};
       }
-    } else if (e.kind == 2 && Connected()) {
+    } else if (e.kind == 2) {
       auto j = ParseBoundedJson(e.data);
       if (!j.is_object())
         continue;
+      if (!Connected()) {
+        // On a relay the host announcement may beat our Connected callback.
+        // Defer only this metadata until admission, never arbitrary replies.
+        if (!using_direct_ && state_ == "connecting" && j.value("type", json{}) == host_infomation)
+          pending_host_info_ = std::move(e.data);
+        continue;
+      }
       last_control_ = Clock::now();
       if (j.value("type", json{}) == "file_browser") {
         if (files_) files_->Message(std::move(j));
@@ -439,23 +470,21 @@ void ControllerSession::Tick() {
           j.value("version", json{}) == 1 && j.contains("id") &&
           j["id"].is_number_unsigned()) {
         const auto id = j["id"].get<uint64_t>();
-        const auto found = remote_results_.find(id);
-        if (found != remote_results_.end()) {
-          found->second = j;
-          if (id == capability_request_) {
-            if (j.value("ok", json{}) == true && j.value("result", json{}).is_object()) {
-              remote_capabilities_ = j["result"];
-              capabilities_received_ = true;
-            }
-            if (remote_capabilities_.value("clipboard", json{}) == true)
-              Send(web_clipboard::kStream, web_clipboard::Frame(
-                  web_clipboard::kHello, 0, web_clipboard::kVersion));
-            if (remote_capabilities_.value("files", json{}) == true)
-              files_ = std::make_unique<ControllerFiles>([this](const char *stream, const std::string &data) {
-                return Send(stream, data);
-              });
-            remote_results_.erase(found);
-          }
+        if (capability_requests_.erase(id)) {
+          if (j.value("ok", json{}) != true || !j.contains("result") || !j["result"].is_object())
+            continue;
+          remote_capabilities_ = std::move(j["result"]);
+          capabilities_received_ = true;
+          capability_requests_.clear();
+          if (remote_capabilities_.value("clipboard", json{}) == true)
+            Send(web_clipboard::kStream, web_clipboard::Frame(
+                web_clipboard::kHello, 0, web_clipboard::kVersion));
+          if (remote_capabilities_.value("files", json{}) == true)
+            files_ = std::make_unique<ControllerFiles>([this](const char *stream, const std::string &data) {
+              return Send(stream, data);
+            });
+        } else if (auto found = remote_results_.find(id); found != remote_results_.end()) {
+          found->second = std::move(j);
         }
         continue;
       }
@@ -471,6 +500,7 @@ void ControllerSession::Tick() {
       if (!a.from_json(e.data))
         continue;
       if (a.type == host_infomation) {
+        if (!capabilities_received_) RequestCapabilities();
         host_platform_ = a.i.platform;
         displays_.clear();
         for (size_t i = 0; i < std::min(a.i.display_num, size_t(64)); ++i)

@@ -1,4 +1,5 @@
 #include "agent_runtime.h"
+#include "controller_diagnostics.h"
 #include "minirtc.h"
 #include "remote_action.h"
 #include "stream_names.h"
@@ -11,6 +12,7 @@
 #include <csignal>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -21,6 +23,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
@@ -60,8 +63,12 @@ Usage: crossdesk-agent --server HOST --password-file PATH [options]
   --password-file PATH     Read one line from a protected file (preferred)
   --password-env VAR       Read the password from an environment variable
   --password TEXT          Literal password (visible in process arguments)
+                           Self-hosted signaling expects a 6-character alphanumeric
+                           device password on first registration
   --turn-mode auto|udp|tcp TURN policy (default auto)
   --state-dir PATH         Private identity directory (default .crossdesk-agent)
+  --log-dir PATH           MiniRTC warnings and errors in PATH/transport.log
+                           (JSON log_dir, default off)
   --allow-diag             Enable fixed read-only diagnostics and published logs
   --allow-exec             Allow authenticated controllers to run arbitrary shell commands
                            as the agent user (JSON allow_exec, default false)
@@ -98,7 +105,7 @@ struct Options {
   std::string server, password;
   int port = 443;
   MiniRtcTurnMode turn = MiniRtcTurnAutoUdpTcp;
-  fs::path dir;
+  fs::path dir, log_dir;
   AgentRuntimeConfig runtime;
 };
 
@@ -148,7 +155,7 @@ Options ParseOptions(int argc, char** argv) {
   }
   config.update(overrides);
   const std::set<std::string> keys{"server", "port", "password", "password_env",
-      "password_file", "turn_mode", "state_dir", "allow_diag", "audit_log",
+      "password_file", "turn_mode", "state_dir", "log_dir", "allow_diag", "audit_log",
       "vpn_profile", "diagnostic_files", "fs_roots", "fs_write_roots",
       "allow_exec", "allow_browser", "cdp_port", "allow_tunnel", "allowlist", "virtual_hosts"};
   for (auto it = config.begin(); it != config.end(); ++it)
@@ -168,6 +175,11 @@ Options ParseOptions(int argc, char** argv) {
   else Require(turn == "auto", "Invalid TURN mode");
   result.dir = agent_detail::Utf8Path(config.value("state_dir", ".crossdesk-agent"));
   Require(!result.dir.empty(), "Invalid state directory");
+  if (config.contains("log_dir")) {
+    const auto path = config.at("log_dir").get<std::string>();
+    Require(!path.empty() && path.find('\0') == std::string::npos, "Invalid log directory");
+    result.log_dir = agent_detail::Utf8Path(path);
+  }
   Require(config.contains("password_env") + config.contains("password_file") +
           config.contains("password") == 1, "Specify exactly one password source");
   if (config.contains("password_env")) {
@@ -400,6 +412,16 @@ std::string HostInformation() {
 }
 
 class Peer {
+  using Clock = std::chrono::steady_clock;
+  struct EarlyControl {
+    Clock::time_point expires;
+    std::string data;
+  };
+  struct ControlRetry {
+    std::string id, data;
+    uint64_t generation;
+  };
+
  public:
   explicit Peer(const Options& options)
       : identity_(options), login_(identity_.Login()), host_info_(HostInformation()),
@@ -412,11 +434,7 @@ class Peer {
                    return MiniRtcGetReliableDataQueuedBytes(peer_, kAgentMuxStream,
                                                             id.data(), id.size());
                  },
-                 [this](const std::string& id) -> uint64_t {
-                   std::lock_guard lock(mutex_);
-                   auto it = controllers_.find(id);
-                   return ready_ && !stopping_ && !failed_ && it != controllers_.end() ? it->second : 0;
-                 }) {
+                 [this](const std::string& id) { return Generation(id); }) {
     params_.signal_server_port = options.port;
     std::memcpy(params_.signal_server_ip, options.server.c_str(), options.server.size() + 1);
     params_.turn_mode = options.turn;
@@ -447,22 +465,32 @@ class Peer {
   }
 
   int Run() {
-    Require(MiniRtcConfigureLogging(MiniRtcLogOff, nullptr, nullptr) == 0, "Logging setup failed");
     peer_ = MiniRtcCreatePeer(&params_);
     Require(peer_ && MiniRtcAddDataStream(peer_, kControlStream, true) == 0 &&
             MiniRtcAddDataStream(peer_, kAgentMuxStream, true) == 0 && MiniRtcInit(peer_) == 0,
             "MiniRTC initialization failed");
     while (!interrupted && !failed_) {
       std::string password_request;
+      std::vector<ControlRetry> retries;
       {
         std::lock_guard lock(mutex_);
+        retries.swap(control_retries_);
+        const auto now = Clock::now();
+        for (auto it = early_.begin(); it != early_.end();) {
+          auto& queue = it->second;
+          while (!queue.empty() && queue.front().expires <= now) queue.pop_front();
+          if (queue.empty()) it = early_.erase(it);
+          else ++it;
+        }
         if (initialize_) {
           initialize_ = false;
           password_request = identity_.PasswordRequest();
-          deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+          deadline_ = now + std::chrono::seconds(15);
         }
-        if (connected_ && !ready_ && std::chrono::steady_clock::now() >= deadline_) failed_ = true;
+        if (connected_ && !ready_ && now >= deadline_) failed_ = true;
       }
+      for (const auto& retry : retries)
+        Send(retry.id, retry.data, kControlStream, retry.generation, false);
       if (!password_request.empty() &&
           MiniRtcSendSignalMessage(peer_, password_request.data(), password_request.size()) != 0)
         failed_ = true;
@@ -481,16 +509,30 @@ class Peer {
     }
   }
 
-  bool Authorized(const std::string& id) {
+  uint64_t Generation(const std::string& id) {
     std::lock_guard lock(mutex_);
-    return ready_ && !stopping_ && !failed_ && controllers_.count(id);
+    const auto it = controllers_.find(id);
+    return ready_ && !stopping_ && !failed_ && it != controllers_.end() ? it->second : 0;
   }
 
-  int Send(const std::string& id, const std::string& data, const char* label) {
+  bool Authorized(const std::string& id) { return Generation(id) != 0; }
+
+  int Send(const std::string& id, const std::string& data, const char* label,
+           uint64_t generation = 0, bool allow_retry = true) {
     std::lock_guard lock(send_mutex_);
-    if (!Authorized(id)) return -1;
-    return MiniRtcSendReliableDataFrameToPeer(peer_, data.data(), data.size(), label,
-                                               id.data(), id.size());
+    const auto current = Generation(id);
+    if (!current || (generation && generation != current)) return -1;
+    const int result = MiniRtcSendReliableDataFrameToPeer(
+        peer_, data.data(), data.size(), label, id.data(), id.size());
+    // Let the ICE callback return before one retry on the main loop. Mux
+    // backpressure is handled separately by AgentRuntime.
+    if (result == -2 && allow_retry && std::string_view(label) == kControlStream) {
+      std::lock_guard guard(mutex_);
+      const auto it = controllers_.find(id);
+      if (it != controllers_.end() && it->second == current && control_retries_.size() < 64)
+        control_retries_.push_back({id, data, current});
+    }
+    return result;
   }
 
   static int Exchange(MiniRtcSignalExchangeStage stage, const char* data, size_t size,
@@ -530,8 +572,11 @@ class Peer {
       self.connected_ = status == MiniRtcSignalConnected;
       // A signaling interruption invalidates queued work even if an existing
       // authenticated RTC connection survives without a second Connected event.
-      if (!self.connected_)
+      if (!self.connected_) {
+        self.early_.clear();
+        self.control_retries_.clear();
         for (auto& entry : self.controllers_) entry.second = ++self.generation_;
+      }
       self.ready_ = self.initialize_ = false;
       if (self.connected_) {
         if (!id || !DeviceId(self.identity_.Id()) ||
@@ -557,21 +602,34 @@ class Peer {
   static void Connection(MiniRtcConnectionStatus status, const char* data,
                          size_t size, void* context) noexcept {
     if (!data || !size || size > 256) return;
+    if (status != MiniRtcConnectionConnected && status != MiniRtcConnectionDisconnected &&
+        status != MiniRtcConnectionFailed && status != MiniRtcConnectionClosed) return;
     auto& self = *static_cast<Peer*>(context);
     try {
       std::string id(data, size);
+      std::deque<EarlyControl> pending;
+      uint64_t generation = 0;
       {
         std::lock_guard lock(self.mutex_);
         if (self.stopping_) return;
         if (status == MiniRtcConnectionConnected) {
-          if (!self.ready_) return;
-          self.controllers_.try_emplace(id, ++self.generation_);
+          if (!self.ready_ || self.failed_) return;
+          generation = self.controllers_.try_emplace(id, ++self.generation_).first->second;
+          if (auto it = self.early_.find(id); it != self.early_.end())
+            pending.swap(it->second);
         } else {
           self.controllers_.erase(id);
+          auto& retries = self.control_retries_;
+          retries.erase(std::remove_if(retries.begin(), retries.end(),
+              [&](const ControlRetry& retry) { return retry.id == id; }), retries.end());
         }
+        self.early_.erase(id);
       }
-      if (status == MiniRtcConnectionConnected) self.Send(id, self.host_info_, kControlStream);
-      else self.runtime_.DisconnectPeer(id);
+      if (status != MiniRtcConnectionConnected) return self.runtime_.DisconnectPeer(id);
+      self.Send(id, self.host_info_, kControlStream, generation);
+      for (const auto& message : pending)
+        if (message.expires > Clock::now())
+          self.Control(id, generation, message.data.data(), message.data.size());
     } catch (...) { self.failed_ = true; }
   }
 
@@ -581,13 +639,35 @@ class Peer {
     auto& self = *static_cast<Peer*>(context);
     try {
       const std::string id(remote, remote_size);
-      if (!self.Authorized(id)) return;
       const std::string_view label(stream, stream_size);
       if (label == kAgentMuxStream) {
-        self.runtime_.OnReceiveMuxData(id, data, size);
+        if (self.Authorized(id)) self.runtime_.OnReceiveMuxData(id, data, size);
         return;
       }
-      if (label != kControlStream || size > 4096) return;
+      if (label != kControlStream || !size || size > 4096) return;
+      uint64_t generation;
+      {
+        // Admission and enqueue must be atomic with Connection's queue drain.
+        std::lock_guard lock(self.mutex_);
+        if (!self.ready_ || self.stopping_ || self.failed_) return;
+        const auto it = self.controllers_.find(id);
+        if (it == self.controllers_.end()) {
+          if (self.early_.size() >= 64 && !self.early_.count(id)) return;
+          auto& queue = self.early_[id];
+          if (queue.size() == 8) queue.pop_front();
+          queue.push_back({Clock::now() + std::chrono::seconds(10), std::string(data, size)});
+          return;
+        }
+        generation = it->second;
+      }
+      self.Control(id, generation, data, size);
+    } catch (...) {
+      // Exceptions cannot cross the C callback boundary.
+    }
+  }
+
+  void Control(const std::string& id, uint64_t generation, const char* data, size_t size) noexcept {
+    try {
       const auto request = Json::parse(data, data + size, nullptr, false);
       if (!request.is_object() || request.at("type") != "automation" || request.at("version") != 1 ||
           !request.at("id").is_number_unsigned() || request.at("id") == 0) return;
@@ -595,14 +675,14 @@ class Peer {
       Json reply{{"type", "automation_result"}, {"version", 1}, {"id", request.at("id")},
                  {"ok", supported}};
       if (supported) {
-        auto capabilities = self.runtime_.Capabilities();
+        auto capabilities = runtime_.Capabilities();
         capabilities["headless"] = true;
         capabilities["video"] = false;
         reply["result"] = std::move(capabilities);
       } else {
         reply["error"] = "UNSUPPORTED_OPERATION";
       }
-      self.Send(id, reply.dump(), kControlStream);
+      Send(id, reply.dump(), kControlStream, generation);
     } catch (...) {
       // Malformed control messages cannot cross the C callback boundary.
     }
@@ -614,9 +694,11 @@ class Peer {
   MiniRtcPeerPtr* peer_ = nullptr;
   std::mutex mutex_, send_mutex_;
   std::map<std::string, uint64_t> controllers_;
+  std::map<std::string, std::deque<EarlyControl>> early_;
+  std::vector<ControlRetry> control_retries_;
   uint64_t generation_ = 0;
   bool ready_ = false, stopping_ = false, printed_ = false, connected_ = false, initialize_ = false;
-  std::chrono::steady_clock::time_point deadline_{};
+  Clock::time_point deadline_{};
   std::atomic<bool> failed_{false};
   AgentRuntime runtime_;
 };
@@ -642,6 +724,12 @@ int main(int argc, char** argv) {
 #endif
     std::signal(SIGINT, Interrupt);
     std::signal(SIGTERM, Interrupt);
+    if (options.log_dir.empty()) {
+      Require(MiniRtcConfigureLogging(MiniRtcLogOff, nullptr, nullptr) == 0, "Logging setup failed");
+    } else {
+      fs::create_directories(options.log_dir);
+      InitializeControllerDiagnostics(agent_detail::Utf8String(options.log_dir), MiniRtcLogWarn);
+    }
     Peer peer(options);
     return peer.Run();
   } catch (const Json::exception&) {

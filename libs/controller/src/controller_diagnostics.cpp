@@ -17,6 +17,9 @@ std::string DiagnosticEvent(const MiniRtcLogRecord &message) {
   if (slash != std::string_view::npos)
     source.remove_prefix(slash + 1);
   const std::string_view text(message.message, message.message_size);
+  if (source == "peer_connection.cpp" &&
+      (text == "Login failed" || text == "SendReliableDataFrame failed, remote peer not found"))
+    return std::string(text);
   if (source == "ws_client.cpp") {
     if (text == "WebSocket connection opened") return std::string(text);
     // These call sites contain library category names, numeric codes and retry
@@ -38,6 +41,7 @@ std::string DiagnosticEvent(const MiniRtcLogRecord &message) {
     return std::string(text); // Fixed stage names, timings and native error codes.
 #endif
   if (source == "ice_transport.cpp") {
+    if (text.rfind("Ice is not connected", 0) == 0) return "Ice is not connected";
     for (const std::string_view prefix : {
              "ICE gathering done: host=", "Selected ICE path: local="}) {
       if (text.substr(0, prefix.size()) == prefix) return std::string(text);
@@ -118,11 +122,11 @@ Diagnostics &State() {
 }
 } // namespace
 
-void InitializeControllerDiagnostics(const std::string &directory) {
+void InitializeControllerDiagnostics(const std::string &directory, MiniRtcLogLevel level) {
   auto &state = State();
   std::lock_guard initialize(state.initialization);
   auto writer = std::make_shared<DiagnosticWriter>(directory);
-  if (MiniRtcConfigureLogging(MiniRtcLogInfo, ReceiveLog, writer.get()) != 0)
+  if (MiniRtcConfigureLogging(level, ReceiveLog, writer.get()) != 0)
     throw std::runtime_error("Unable to configure MiniRTC diagnostics");
   std::lock_guard lock(state.mutex);
   state.writer = std::move(writer);

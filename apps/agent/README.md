@@ -14,8 +14,9 @@ run the following commands.
 ```sh
 xmake f -c -y -p macosx -a arm64 -m release --target_minver=13.0 \
   --CROSSDESK_BUILD_DESKTOP=n --CROSSDESK_BUILD_CLI=n --CROSSDESK_BUILD_AGENT=y --USE_CUDA=n
-xmake build crossdesk-agent crossdesk_agent_runtime_test
+xmake build crossdesk-agent crossdesk_agent_runtime_test crossdesk_startup_test
 ./build/macosx/arm64/release/crossdesk_agent_runtime_test
+./build/macosx/arm64/release/crossdesk_startup_test
 ./build/macosx/arm64/release/crossdesk-agent --help
 ```
 
@@ -59,7 +60,8 @@ CLI values override the corresponding JSON keys. Use exactly one password
 source. Prefer a protected one-line password file or `--password-env VAR`.
 A literal `--password` is visible in process arguments. The supplied password
 protects the persisted Ed25519 private key and initializes the remote access
-password on first registration. Keep it in secure storage. A different password
+password on first registration. Self-hosted signaling expects six alphanumeric
+characters for that initial device password. Keep it in secure storage. A different password
 cannot unlock an existing identity. The agent does not rotate existing passwords.
 
 Registration uses the desktop's device-login v1 challenge protocol. The first
@@ -68,6 +70,10 @@ encrypted private key, endpoint and pending initialization request ID in
 `identity.json`. It prints `DEVICE_ID=123456789` (example) only after the server
 confirms initialization. Later logins use the same device key and ID. No
 fallback to an unsigned server is attempted.
+
+MiniRTC logging is off by default. Set `--log-dir PATH` or JSON `log_dir` to
+write filtered transport warnings and errors to the rotating `PATH/transport.log`.
+The agent reserves stdout for the device ID during normal operation.
 
 The optional systemd example uses a dynamic user, a private state directory and
 a systemd credential. It assumes the paths in the example and a configuration

@@ -7,10 +7,12 @@
 #ifndef _CONTROLLER_DIAGNOSTICS_H_
 #define _CONTROLLER_DIAGNOSTICS_H_
 
+#include <minirtc.h>
 #include <string>
 
 namespace crossdesk {
-void InitializeControllerDiagnostics(const std::string &directory);
+void InitializeControllerDiagnostics(const std::string &directory,
+                                     MiniRtcLogLevel level = MiniRtcLogInfo);
 void WriteControllerDiagnostic(const std::string &message) noexcept;
 }
 

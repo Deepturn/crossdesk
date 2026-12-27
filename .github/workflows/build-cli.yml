@@ -134,7 +134,7 @@ jobs:
           path: ${{ env.XMAKE_PKG_INSTALLDIR }}
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
       - name: Build CLI, agent and native tests
-        run: xmake build crossdesk-cli crossdesk-agent crossdesk_wire_test crossdesk_agent_mux_test crossdesk_agent_runtime_test
+        run: xmake build crossdesk-cli crossdesk-agent crossdesk_wire_test crossdesk_agent_mux_test crossdesk_agent_runtime_test crossdesk_startup_test
       - name: Sign macOS CLI and agent
         if: runner.os == 'macOS'
         run: codesign --force --sign - build/macosx/${{ matrix.arch }}/release/crossdesk-cli build/macosx/${{ matrix.arch }}/release/crossdesk-agent
@@ -144,6 +144,8 @@ jobs:
         run: xmake run crossdesk_agent_mux_test
       - name: Test agent runtime
         run: xmake run crossdesk_agent_runtime_test
+      - name: Test controller and agent startup
+        run: xmake run crossdesk_startup_test
       - name: Check agent startup
         run: xmake run crossdesk-agent --help
       - name: Report native environment
