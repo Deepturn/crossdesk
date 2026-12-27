@@ -217,6 +217,51 @@ std::string Environment(const char* name) {
 #endif
 }
 
+std::vector<std::string> ParseRoots(const std::string& text) {
+  const auto first = text.find_first_not_of(" \t\r\n");
+  if (first != std::string::npos && text[first] == '[')
+    return Json::parse(text).get<std::vector<std::string>>();
+  std::vector<std::string> roots;
+  size_t start = 0;
+  for (;;) {
+    const auto comma = text.find(',', start);
+    roots.push_back(text.substr(start, comma - start));
+    if (comma == std::string::npos) return roots;
+    start = comma + 1;
+  }
+}
+
+AgentRuntimeConfig DesktopConfig(const std::function<std::string(const char*)>& env) {
+  auto enabled = [&](const char* key) {
+    const auto value = env(key);
+    return value == "1" || value == "true";
+  };
+  AgentRuntimeConfig config;
+  config.allow_diag = enabled("CROSSDESK_AGENT_ALLOW_DIAG");
+  config.allow_exec = enabled("CROSSDESK_AGENT_ALLOW_EXEC");
+  config.allow_tunnel = enabled("CROSSDESK_AGENT_ALLOW_TUNNEL");
+  config.allow_browser = enabled("CROSSDESK_AGENT_ALLOW_BROWSER");
+  const auto port = env("CROSSDESK_AGENT_CDP_PORT");
+  if (!port.empty()) {
+    const auto* end = port.data() + port.size();
+    const auto parsed = std::from_chars(port.data(), end, config.browser_cdp_port);
+    if (parsed.ec != std::errc() || parsed.ptr != end)
+      throw std::invalid_argument("Invalid CDP port");
+  }
+  const auto roots = env("CROSSDESK_AGENT_FS_ROOTS");
+  const auto writes = env("CROSSDESK_AGENT_FS_WRITE_ROOTS");
+  if (!roots.empty()) config.fs_roots = ParseRoots(roots);
+  if (!writes.empty()) config.fs_write_roots = ParseRoots(writes);
+  ParseTunnelOptions(config, env("CROSSDESK_AGENT_TUNNEL_ALLOWLIST"),
+                     env("CROSSDESK_AGENT_VIRTUAL_HOSTS"));
+  config.audit_log_path = env("CROSSDESK_AGENT_AUDIT_LOG");
+  const auto files = env("CROSSDESK_AGENT_DIAGNOSTIC_FILES");
+  if (!files.empty()) Json::parse(files).get_to(config.diagnostic_files);
+  const auto profile = env("CROSSDESK_AGENT_VPN_PROFILE");
+  if (!profile.empty()) config.vpn_profile = ParseProfile(Json::parse(profile));
+  return ValidateConfig(std::move(config));
+}
+
 AgentRuntimeConfig::VpnProfile ParseProfile(const Json& value) {
   const auto port = value.value("probe_port", int64_t{0});
   if (port < 0 || port > 65535 ||
@@ -230,7 +275,6 @@ AgentRuntimeConfig ValidateConfig(AgentRuntimeConfig config) {
   if (config.browser_cdp_host != "127.0.0.1" ||
       config.browser_cdp_port < 1 || config.browser_cdp_port > 65535)
     throw std::invalid_argument("Invalid loopback CDP endpoint");
-  if (config.allow_browser) throw std::invalid_argument("Browser access is unavailable");
   (void)TunnelPolicy(config);
   // Pin the administrator's grant at startup. Re-resolving a replaced root
   // symlink on each request could silently grant a different directory.

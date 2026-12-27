@@ -61,6 +61,7 @@ struct AgentRuntime::Impl {
   const QueuedBytesFn queued;
   const SessionEpochFn epoch;
   agent_detail::JobManager jobs{config};
+  std::unique_ptr<agent_detail::BrowserCdp> browser;
   std::mutex audit_mutex;
   std::deque<std::pair<std::string, Json>> recent;
   std::unique_ptr<agent_detail::TunnelEgress> tunnels;
@@ -81,6 +82,8 @@ struct AgentRuntime::Impl {
         queued(std::move(backlog)), epoch(std::move(generation)) {
     if (!send || !queued) throw std::invalid_argument("Missing agent transport");
     try {
+      if (config.allow_browser)
+        browser = std::make_unique<agent_detail::BrowserCdp>(config.browser_cdp_port);
       if (config.allow_tunnel)
         tunnels = std::make_unique<agent_detail::TunnelEgress>(config, send, queued, epoch,
             [this](const std::string& peer, Json row) { Audit(peer, std::move(row)); });
@@ -105,6 +108,7 @@ struct AgentRuntime::Impl {
       retry.notify_all();
       jobs.Stop();
       for (auto& worker : workers) worker.join();
+      browser.reset();
       tunnels.reset();
     });
   }
@@ -226,7 +230,10 @@ struct AgentRuntime::Impl {
   }
 
   Json Request(Session& session, const std::string& method, const Json& params) {
-    if (method == "browser") throw Error{"BROWSER_DISABLED"};
+    if (method == "browser") {
+      if (!browser) throw Error{"BROWSER_DISABLED"};
+      return browser->Request(params, session.cancelled);
+    }
     if (method == "fs") return agent_detail::DiagnosticFiles(config, params, session.cancelled);
     if (method == "tunnel_list" && (tunnels || config.allow_diag)) {
       Json streams = tunnels ? tunnels->List(session.shared_from_this()) : Json::array();
@@ -342,8 +349,12 @@ void AgentRuntime::DisconnectPeer(const std::string& peer) {
   }
 }
 Json AgentRuntime::Capabilities() const {
-  return {{"agent_mux", true}, {"diag", impl_->config.allow_diag}, {"exec", impl_->config.allow_exec},
-          {"fs", true}, {"vpn_health", true}, {"tunnel", impl_->config.allow_tunnel}, {"browser", false}};
+  const auto& config = impl_->config;
+  const bool read_files = config.allow_diag &&
+      (!config.fs_roots.empty() || !config.diagnostic_files.empty());
+  return {{"agent_mux", true}, {"diag", config.allow_diag}, {"exec", config.allow_exec},
+          {"fs", read_files || !config.fs_write_roots.empty()}, {"vpn_health", config.allow_diag},
+          {"tunnel", config.allow_tunnel}, {"browser", config.allow_browser}};
 }
 void AgentRuntime::OnReceiveMuxData(const std::string& peer, const char* data, size_t size) noexcept {
   if (!data || peer.empty() || peer.size() > 256 || size > mux::kHeaderSize + mux::kMaxPayload) return;

@@ -1,9 +1,10 @@
 # CrossDesk diagnostic peer
 
-This headless peer serves read-only diagnostics over an authenticated CrossDesk
-connection. It registers only `control_data` and `agent_mux`. Diagnostics are off
-by default. There is no shell, file editing, TCP forwarding or browser control.
-Requests for those operations fail closed.
+This headless peer registers only `control_data` and `agent_mux` on an authenticated
+CrossDesk connection. Diagnostics, file grants, shell execution, TCP forwarding
+and browser control are off by default. Enable only the permissions needed by
+all authorized controllers. Shell commands run as the agent user and are not
+restricted by the file or tunnel allowlists.
 
 ## Build and test
 
@@ -18,7 +19,8 @@ xmake build crossdesk-agent crossdesk_agent_runtime_test
 ./build/macosx/arm64/release/crossdesk-agent --help
 ```
 
-The runtime requires C++17, the wire library, nlohmann/json and OpenSSL 3.
+The runtime requires C++17, the wire library, nlohmann/json, OpenSSL 3,
+standalone Asio and MiniRTC's WebSocket++ package.
 The executable also links the static MiniRTC transport and its platform
 dependencies. On macOS the agent opts out of GIO's Cocoa notification provider.
 Check the linked binary with `otool -L` when upgrading MiniRTC or GLib.
@@ -75,9 +77,10 @@ diagnostics by itself. Building the target does not install or start a service.
 ## Controller contract
 
 The control stream accepts a version 1 automation `capabilities` request.
-`headless`, `agent_mux`, `fs` and `vpn_health` indicate protocol support.
-`video`, `exec`, `tunnel` and `browser` are false. Check `diag` for effective
-read access. The agent rejects attempts to enable unsupported modes at startup.
+`headless` and `agent_mux` are true and `video` is false. The runtime reports
+effective permissions. `vpn_health` follows `diag`. `fs` requires a readable grant
+(with diagnostics enabled) or a write grant. A write grant alone does not enable
+read operations. `exec`, `browser` and `tunnel` have independent switches.
 
 RPC requests use stream 0 with `id`, `method` and `params`. Responses contain
 `id`, `ok` and either `result` or `error.code`. Each reliable message carries one
@@ -86,14 +89,17 @@ Requests on a peer must finish their fragments in order within 15 seconds and
 512 KiB. The runtime serializes replies per peer and retries transport
 backpressure with the same encoded frame.
 
-- `exec_run` accepts only `diagnostic` mode and the exact names `hostname`,
-  `whoami`, `uname` and `uptime`. Native APIs supply their results. Arguments and
-  working directories are rejected. The default wait is 5000 ms. Use
+- `exec_run` defaults to fixed `diagnostic` commands. Mode `exec` requires
+  `--allow-exec` and accepts shell commands. Use `timeout_ms=0` to return a
+  background job ID immediately. The default wait is 5000 ms. Use
   `operation_id` for deduplication within the 128-job in-memory cache.
-  `exec_status`, `exec_output` and `exec_cancel` take a job ID or operation ID
-  scoped to the same peer. Output reads drain stdout. Cancellation discards
-  pending work or its result.
-- `fs` accepts a published name in `path`. Use trusted parent directories and
+  `exec_status`, `exec_output` and `exec_cancel` take a job ID or operation ID.
+  Jobs survive controller disconnects within the same runtime. Output reads
+  drain stdout and stderr.
+- `fs` accepts a published name or a path under an allowed read directory.
+  `patch` and `rollback` require an explicit write directory. Preview a patch
+  with `dry_run=true` and keep the applied patch's `backup_path` for rollback.
+  Use trusted parent directories and
   files safe for every admitted controller. Log content is returned verbatim.
   `stat`, `sha256`, `read_lines`, `tail` and `grep` are supported. Reads start at
   line 1 and cap at 500 lines. Tail reads at most 1000 lines backwards in 64 KiB
@@ -106,10 +112,16 @@ backpressure with the same encoded frame.
   budget is 1500 ms. System DNS resolution can take longer. A request may
   repeat the local settings and cannot select other targets. An empty profile
   returns `configured=false` and performs no checks.
-- Tunnel opens receive `TUNNEL_DISABLED`. `tunnel_list` returns an empty stream
-  list and the requesting peer's recent denials. The JSONL audit log defaults
-  to `STATE_DIR/audit.jsonl` and records time, peer, method, stream and outcome.
-  It omits command arguments, file contents and request bodies.
+- Tunnel opens require local allowlist matching before virtual host translation.
+  `tunnel_list` reports active streams and recent audit entries for the peer.
+- `browser` uses persistent page sessions on `127.0.0.1` only (default port 9222).
+  Network diagnostics redact sensitive headers and strip URL query strings and
+  fragments. JavaScript evaluation can access private data in the browser.
+  Use a dedicated browser profile.
+
+The JSONL audit log defaults to `STATE_DIR/audit.jsonl` and records time, peer,
+method, stream and outcome. It omits command arguments, file contents and
+request bodies.
 
 ## Desktop host
 
@@ -119,7 +131,24 @@ Viewer, direct LAN, managed frontend and unattended service sessions do not
 advertise this integration. The desktop uses the existing controller transport
 and dispatches mux work outside the UI task queue.
 
-Set `CROSSDESK_AGENT_ALLOW_DIAG=1` or `true` before launching the desktop.
+Set environment variables before launching the desktop. Prefix each variable
+in the last column with `CROSSDESK_AGENT_`. Boolean switches accept `1` or `true`.
+
+| Agent CLI | Agent JSON | Desktop variable suffix |
+| --- | --- | --- |
+| `--allow-diag` | `allow_diag` | `ALLOW_DIAG` |
+| `--fs-roots` | `fs_roots` | `FS_ROOTS` |
+| `--fs-write-roots` | `fs_write_roots` | `FS_WRITE_ROOTS` |
+| `--allow-exec` | `allow_exec` | `ALLOW_EXEC` |
+| `--allow-tunnel` | `allow_tunnel` | `ALLOW_TUNNEL` |
+| `--allowlist` | `allowlist` or `tunnel_allowlist` | `TUNNEL_ALLOWLIST` |
+| `--virtual-hosts` | `virtual_hosts` | `VIRTUAL_HOSTS` |
+| `--allow-browser` | `allow_browser` | `ALLOW_BROWSER` |
+| `--cdp-port` | `cdp_port` or `browser_cdp_port` | `CDP_PORT` |
+
+Use JSON arrays for absolute directories and tunnel rules, and a JSON object
+for virtual hosts. CLI and desktop settings also accept comma-separated lists
+and `host=ip` mappings. Tunnel access requires a nonempty allowlist.
 `CROSSDESK_AGENT_DIAGNOSTIC_FILES` and `CROSSDESK_AGENT_VPN_PROFILE` accept the
 corresponding JSON objects above. Set `CROSSDESK_AGENT_AUDIT_LOG` to a writable
 private JSONL path for persistent auditing. Without that path, the desktop keeps

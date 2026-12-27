@@ -65,6 +65,9 @@ Usage: crossdesk-agent --server HOST --password-file PATH [options]
   --allow-diag             Enable fixed read-only diagnostics and published logs
   --allow-exec             Allow authenticated controllers to run arbitrary shell commands
                            as the agent user (JSON allow_exec, default false)
+  --allow-browser          Allow CDP page control and JavaScript evaluation (off by default)
+  --cdp-port PORT          Local Chrome endpoint at 127.0.0.1 (default 9222)
+                           JSON keys allow_browser (boolean) and cdp_port (integer)
   --fs-roots CSV           Absolute read directories (requires --allow-diag)
   --fs-write-roots CSV     Absolute patch/rollback directories (disabled by default)
                            JSON keys fs_roots and fs_write_roots take string arrays
@@ -75,7 +78,6 @@ Usage: crossdesk-agent --server HOST --password-file PATH [options]
   --audit-log PATH         JSONL audit path (default STATE_DIR/audit.jsonl)
   --vpn-profile JSON       Local fixed VPN health checks
   --help                   Show this help
-Unavailable: --allow-browser, --cdp-port.
 )";
 
 void Require(bool ok, const char* reason) {
@@ -108,12 +110,11 @@ Options ParseOptions(int argc, char** argv) {
     Require(name.rfind("--", 0) == 0, "Expected a long option");
     name.erase(0, 2);
     std::replace(name.begin(), name.end(), '-', '_');
-    if (name == "allow_diag" || name == "allow_exec" || name == "allow_tunnel") {
+    if (name == "allow_diag" || name == "allow_exec" ||
+        name == "allow_tunnel" || name == "allow_browser") {
       overrides[name] = true;
       continue;
     }
-    if (name == "allow_browser" || name == "cdp_port")
-      throw std::runtime_error("Browser access is unavailable");
     Require(++i < argc, "Missing option value");
     std::string value = argv[i];
     if (name == "config") {
@@ -121,7 +122,7 @@ Options ParseOptions(int argc, char** argv) {
       config = Json::parse(Read(agent_detail::Utf8Path(value)));
       Require(config.is_object(), "Expected a JSON object");
       loaded = true;
-    } else if (name == "port") {
+    } else if (name == "port" || name == "cdp_port") {
       int number = 0;
       const auto* end = value.data() + value.size();
       const auto parsed = std::from_chars(value.data(), end, number);
@@ -130,15 +131,7 @@ Options ParseOptions(int argc, char** argv) {
     } else if (name == "vpn_profile") {
       overrides[name] = Json::parse(value);
     } else if (name == "fs_roots" || name == "fs_write_roots") {
-      Json roots = Json::array();
-      size_t start = 0;
-      for (;;) {
-        const auto comma = value.find(',', start);
-        roots.push_back(value.substr(start, comma - start));
-        if (comma == std::string::npos) break;
-        start = comma + 1;
-      }
-      overrides[name] = std::move(roots);
+      overrides[name] = agent_detail::ParseRoots(value);
     } else {
       overrides[name] = value;
     }
@@ -148,11 +141,16 @@ Options ParseOptions(int argc, char** argv) {
     config["allowlist"] = config.at("tunnel_allowlist");
     config.erase("tunnel_allowlist");
   }
+  if (config.contains("browser_cdp_port")) {
+    Require(!config.contains("cdp_port"), "Specify only one CDP port");
+    config["cdp_port"] = config.at("browser_cdp_port");
+    config.erase("browser_cdp_port");
+  }
   config.update(overrides);
   const std::set<std::string> keys{"server", "port", "password", "password_env",
       "password_file", "turn_mode", "state_dir", "allow_diag", "audit_log",
       "vpn_profile", "diagnostic_files", "fs_roots", "fs_write_roots",
-      "allow_exec", "allow_browser", "allow_tunnel", "allowlist", "virtual_hosts"};
+      "allow_exec", "allow_browser", "cdp_port", "allow_tunnel", "allowlist", "virtual_hosts"};
   for (auto it = config.begin(); it != config.end(); ++it)
     Require(keys.count(it.key()) != 0, "Unknown option or configuration key");
   Options result;
@@ -190,7 +188,15 @@ Options ParseOptions(int argc, char** argv) {
   Require(!config.contains("allow_exec") || config.at("allow_exec").is_boolean(),
           "Expected boolean allow_exec");
   options.allow_exec = config.value("allow_exec", false);
+  Require(!config.contains("allow_browser") || config.at("allow_browser").is_boolean(),
+          "Expected boolean allow_browser");
   options.allow_browser = config.value("allow_browser", false);
+  if (config.contains("cdp_port")) {
+    const auto& cdp_port = config.at("cdp_port");
+    Require(cdp_port.is_number_integer() && cdp_port >= 1 && cdp_port <= 65535,
+            "Invalid CDP port");
+    options.browser_cdp_port = cdp_port.get<int>();
+  }
   Require(!config.contains("allow_tunnel") || config.at("allow_tunnel").is_boolean(),
           "Expected boolean allow_tunnel");
   options.allow_tunnel = config.value("allow_tunnel", false);

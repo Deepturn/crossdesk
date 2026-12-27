@@ -34,26 +34,12 @@ namespace crossdesk {
 #ifdef CROSSDESK_AGENT_RUNTIME
 namespace {
 AgentRuntimeConfig AgentOptions() {
-  AgentRuntimeConfig config;
   try {
-    const auto diag = agent_detail::Environment("CROSSDESK_AGENT_ALLOW_DIAG");
-    config.allow_diag = diag == "1" || diag == "true";
-    const auto tunnel = agent_detail::Environment("CROSSDESK_AGENT_ALLOW_TUNNEL");
-    config.allow_tunnel = tunnel == "1" || tunnel == "true";
-    agent_detail::ParseTunnelOptions(config,
-        agent_detail::Environment("CROSSDESK_AGENT_TUNNEL_ALLOWLIST"),
-        agent_detail::Environment("CROSSDESK_AGENT_VIRTUAL_HOSTS"));
-    config.audit_log_path = agent_detail::Environment("CROSSDESK_AGENT_AUDIT_LOG");
-    const auto files = agent_detail::Environment("CROSSDESK_AGENT_DIAGNOSTIC_FILES");
-    if (!files.empty()) nlohmann::json::parse(files).get_to(config.diagnostic_files);
-    const auto profile = agent_detail::Environment("CROSSDESK_AGENT_VPN_PROFILE");
-    if (!profile.empty()) config.vpn_profile = agent_detail::ParseProfile(nlohmann::json::parse(profile));
-    agent_detail::ValidateConfig(config);
+    return agent_detail::DesktopConfig(agent_detail::Environment);
   } catch (...) {
-    LOG_WARN("Invalid agent settings, diagnostics and tunneling disabled");
+    LOG_WARN("Invalid agent settings, all optional agent capabilities disabled");
     return {};
   }
-  return config;
 }
 }  // namespace
 #endif

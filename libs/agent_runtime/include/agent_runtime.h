@@ -91,9 +91,22 @@ inline std::string Utf8String(const std::filesystem::path& path) {
   return {bytes.begin(), bytes.end()};
 }
 std::string Environment(const char* name);
+AgentRuntimeConfig DesktopConfig(const std::function<std::string(const char*)>& env);
+std::vector<std::string> ParseRoots(const std::string& text);
 AgentRuntimeConfig::VpnProfile ParseProfile(const Json& value);
 void ParseTunnelOptions(AgentRuntimeConfig& config, const Json& rules, const Json& hosts);
 AgentRuntimeConfig ValidateConfig(AgentRuntimeConfig config);
+
+class BrowserCdp {
+ public:
+  explicit BrowserCdp(int port);
+  ~BrowserCdp();
+  Json Request(const Json& params, const std::atomic<bool>& cancelled);
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
 
 class TunnelPolicy {
  public:
