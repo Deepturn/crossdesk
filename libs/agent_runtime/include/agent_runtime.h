@@ -95,6 +95,17 @@ AgentRuntimeConfig::VpnProfile ParseProfile(const Json& value);
 void ParseTunnelOptions(AgentRuntimeConfig& config, const Json& rules, const Json& hosts);
 AgentRuntimeConfig ValidateConfig(AgentRuntimeConfig config);
 
+class BrowserCdp {
+ public:
+  explicit BrowserCdp(int port);
+  ~BrowserCdp();
+  Json Request(const Json& params, const std::atomic<bool>& cancelled);
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
+
 class TunnelPolicy {
  public:
   explicit TunnelPolicy(const AgentRuntimeConfig& config);

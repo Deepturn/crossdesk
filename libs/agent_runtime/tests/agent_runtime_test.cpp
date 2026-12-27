@@ -17,6 +17,8 @@
 #include <thread>
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
+#include <websocketpp/config/asio_no_tls.hpp>
+#include <websocketpp/server.hpp>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -299,7 +301,216 @@ void TestAllowlist() {
   invalid();
   config.allow_exec = false;
   config.allow_browser = true;
+  Check(agent_detail::ValidateConfig(config).browser_cdp_port == 9222, "default CDP port");
+  for (int port : {1, 65535}) {
+    config.browser_cdp_port = port;
+    agent_detail::ValidateConfig(config);
+  }
+  for (int port : {-1, 0, 65536}) {
+    config.browser_cdp_port = port;
+    invalid();
+  }
+  config.browser_cdp_port = 9222;
+  config.browser_cdp_host = "localhost";
   invalid();
+}
+
+struct MockCdp {
+  using Server = websocketpp::server<websocketpp::config::asio>;
+  using Handle = websocketpp::connection_hdl;
+  Server server;
+  std::thread worker;
+  int port;
+  std::atomic<int> discovery{0}, opened{0}, closed{0}, enables{0};
+  std::atomic<bool> stalled{false}, failed{false};
+  std::map<Handle, std::set<std::string>, std::owner_less<Handle>> domains;
+
+  MockCdp() {
+    server.clear_access_channels(websocketpp::log::alevel::all);
+    server.clear_error_channels(websocketpp::log::elevel::all);
+    server.init_asio();
+    server.set_http_handler([this](Handle h) {
+      auto c = server.get_con_from_hdl(h);
+      ++discovery;
+      if (c->get_resource() != "/json/list" || c->get_request().get_method() != "GET") failed = true;
+      Json list = Json::array({{{"type", "worker"}, {"id", "worker"}}});
+      for (const std::string id : {"one", "two", "bad"}) {
+        const auto path = id == "bad" ? "/devtools/browser/bad" : "/devtools/page/" + id;
+        list.push_back({{"type", "page"}, {"id", id}, {"title", "FastGPT"},
+                        {"url", "https://app.test/?token=SECRET_TOKEN"},
+                        {"webSocketDebuggerUrl", "ws://192.0.2.1:1" + path + "?token=SECRET_TOKEN"}});
+      }
+      c->set_status(websocketpp::http::status_code::ok);
+      c->set_body(list.dump());
+    });
+    server.set_validate_handler([this](Handle h) {
+      auto c = server.get_con_from_hdl(h);
+      return (c->get_resource() == "/devtools/page/one" || c->get_resource() == "/devtools/page/two") &&
+             c->get_request_header("Host") == "127.0.0.1:" + std::to_string(port);
+    });
+    server.set_open_handler([this](Handle) { ++opened; });
+    server.set_close_handler([this](Handle h) { domains.erase(h); ++closed; });
+    server.set_message_handler([this](Handle h, Server::message_ptr msg) {
+      try {
+        Reply(h, Json::parse(msg->get_payload()));
+      } catch (...) {
+        failed = true;
+      }
+    });
+    server.listen(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0));
+    websocketpp::lib::error_code ec;
+    port = server.get_local_endpoint(ec).port();
+    Check(!ec && port, "CDP mock bind");
+    server.start_accept();
+    worker = std::thread([this] { server.run(); });
+  }
+
+  ~MockCdp() {
+    server.stop();
+    worker.join();
+  }
+
+  void Send(Handle h, const Json& data) {
+    server.send(h, data.dump(), websocketpp::frame::opcode::text);
+  }
+
+  void Log(Handle h, const std::string& text) {
+    Send(h, {{"method", "Runtime.consoleAPICalled"}, {"params", {{"type", "error"}, {"timestamp", 42},
+             {"args", Json::array({{{"type", "string"}, {"value", text}}})}}}});
+  }
+
+  void Reply(Handle h, const Json& command) {
+    const auto method = command.at("method").get<std::string>();
+    Json reply{{"id", command.at("id")}, {"result", Json::object()}};
+    if (method != "Runtime.evaluate") {
+      if (!domains[h].insert(method).second) failed = true;
+      ++enables;
+      Send(h, reply);
+      if (method == "Network.enable" && server.get_con_from_hdl(h)->get_resource() == "/devtools/page/two") {
+        server.set_timer(40, [this, h](websocketpp::lib::error_code ec) {
+          if (!ec) Log(h, "replayed");
+        });
+      }
+      return;
+    }
+    if (domains[h] != std::set<std::string>{"Page.enable", "DOM.enable", "Runtime.enable", "Network.enable"} ||
+        command.at("params").at("returnByValue") != true) failed = true;
+    const auto js = command.at("params").at("expression").get<std::string>();
+    auto contains = [&](const char* part) { return js.find(part) != std::string::npos; };
+    Json value;
+    if (contains("document.title") && contains("innerText") && contains("querySelectorAll")) {
+      value = {{"title", "FastGPT"}, {"url", "https://app.test/#SECRET_TOKEN"},
+               {"text", std::string(32767, 'a') + "中"}, {"elements", Json::array({{{"tag", "input"}}})}};
+    } else if (contains("scrollIntoView") && contains(".click()") && contains("#submit")) {
+      reply["result"]["result"]["value"] = true;
+      Send(h, reply);
+      // Notifications after the ACK must still be collected on the same socket.
+      Log(h, "MOCK_FASTGPT_ERR");
+      Json headers{{"Authorization", "Bearer SECRET_TOKEN"}, {"Cookie", "sid=SECRET_TOKEN"},
+                   {"X-Api-Key", "SECRET_TOKEN"}, {"x-Trace", "ok"}, {"X-Misc", "bearerId bEaReR SECRET_TOKEN"},
+                   {"PROXY-authorization", "SECRET_TOKEN"}, {"X-Password", "SECRET_TOKEN"}};
+      Json request{{"url", "https://api.test/upload?access_token=SECRET_TOKEN"}, {"method", "POST"},
+                   {"headers", headers}, {"postData", "SECRET_TOKEN"}};
+      Send(h, {{"method", "Network.requestWillBeSent"}, {"params", {{"requestId", "r"}, {"request", request}}}});
+      Json response{{"status", 413}, {"headers", {{"set-Cookie", "SECRET_TOKEN"}, {"X-SECRET", "SECRET_TOKEN"},
+                                                  {"x-auth-tOkEn", "SECRET_TOKEN"}, {"Server", "mock"}}}};
+      server.set_timer(40, [this, h, response](websocketpp::lib::error_code ec) {
+        if (ec) return;
+        Send(h, {{"method", "Network.responseReceivedExtraInfo"}, {"params", {{"requestId", "r"},
+                 {"headers", {{"X-Extra-Token", "SECRET_TOKEN"}}}}}});
+        Send(h, {{"method", "Network.responseReceived"},
+                 {"params", {{"requestId", "r"}, {"response", response}}}});
+      });
+      return;
+    } else if (contains("focus()") && contains("dispatchEvent") && contains("input") && contains("change") &&
+               contains("#query") && contains(R"("a\"b\nc")")) {
+      value = true;
+    } else if (js == "6 * 7") {
+      value = 42;
+    } else if (js == "large") {
+      value = std::string(131073, 'x');
+    } else if (js == "burst") {
+      for (int i = 0; i < 260; ++i) {
+        Log(h, std::to_string(i));
+        Send(h, {{"method", "Network.responseReceived"}, {"params", {{"requestId", std::to_string(i)},
+                  {"response", {{"status", 200}, {"url", "https://app.test/" + std::to_string(i)}}}}}});
+      }
+      value = true;
+    } else if (js == "stall") {
+      stalled = true;
+      return;
+    } else {
+      failed = true;
+    }
+    reply["result"]["result"]["value"] = value;
+    Send(h, reply);
+  }
+};
+
+void TestBrowser() {
+  MockCdp mock;
+  AgentRuntimeConfig config;
+  config.browser_cdp_port = mock.port;
+  Denied(Transport(config).Call("browser", {{"operation", "tabs"}}), "BROWSER_DISABLED");
+  config.allow_browser = true;
+  Transport t(config);
+  Check(t.runtime.Capabilities().at("browser") && !t.runtime.Capabilities().at("diag"), "browser only");
+  for (auto port : {1LL, 4294967296LL + mock.port})
+    Denied(t.Call("browser", {{"operation", "tabs"}, {"port", port}}), "CDP_PORT_MISMATCH");
+  Denied(t.Call("browser", {{"operation", "tabs"}, {"port", std::to_string(mock.port)}}), "CDP_PORT_MISMATCH");
+  Denied(t.Call("browser", {{"operation", "console"}, {"limit", -1}}), "INVALID_ARGUMENT");
+  Denied(t.Call("browser", {{"operation", "tabs"}, {"host", "example.org"}}), "INVALID_ARGUMENT");
+  Check(mock.discovery == 0, "CDP override reached endpoint");
+  const auto tabs = t.Result("browser", {{"operation", "tabs"}, {"port", mock.port}}).at("tabs");
+  Check(tabs.size() == 4 && tabs.at(1) == Json{{"id", "one"}, {"title", "FastGPT"},
+        {"url", "https://app.test/"}, {"type", "page"}} &&
+        tabs.dump().find("SECRET_TOKEN") == std::string::npos, "CDP tab metadata");
+  Denied(t.Call("browser", {{"operation", "snapshot"}, {"target_id", "bad"}}), "CDP_INVALID_TARGET");
+  Denied(t.Call("browser", {{"operation", "snapshot"}, {"target_id", "worker"}}), "CDP_TARGET_NOT_FOUND");
+  const auto snapshot = t.Result("browser", {{"operation", "snapshot"}});
+  Check(snapshot.at("target_id") == "one" && snapshot.at("title") == "FastGPT" &&
+        snapshot.at("text") == std::string(32767, 'a') && snapshot.at("elements").size() == 1 &&
+        snapshot.at("url") == "https://app.test/", "bounded first-page snapshot");
+  Check(t.Result("browser", {{"operation", "fill"}, {"selector", "#query"}, {"value", "a\"b\nc"}}) ==
+        Json{{"filled", true}, {"selector", "#query"}}, "fill");
+  Check(t.Result("browser", {{"operation", "click"}, {"selector", "#submit"}, {"target_id", "one"}}) ==
+        Json{{"clicked", true}, {"selector", "#submit"}}, "click");
+  const auto network = t.Result("browser", {{"operation", "network"}, {"target_id", "one"}}).at("events");
+  Check(t.Result("browser", {{"operation", "evaluate"}, {"expression", "6 * 7"}}).at("value") == 42,
+        "evaluate");
+  const auto logs = t.Result("browser", {{"operation", "console"}, {"limit", 1}}).at("events");
+  Check(logs.size() == 1 && logs.front() == Json{{"level", "error"}, {"text", "MOCK_FASTGPT_ERR"},
+        {"timestamp", 42}}, "persistent console");
+  const auto& row = network.at(0);
+  Check(network.size() == 1 && row.at("url") == "https://api.test/upload" && row.at("method") == "POST" &&
+        row.at("status") == 413 && row.at("headers").at("x-Trace") == "ok" &&
+        row.at("response_headers").at("Server") == "mock" &&
+        network.dump().find("SECRET_TOKEN") == std::string::npos, "network status or secret leaked");
+  for (auto key : {"Authorization", "Cookie", "X-Api-Key", "PROXY-authorization", "X-Password", "X-Misc"})
+    Check(row.at("headers").at(key) == "[REDACTED]", "request header redaction");
+  for (auto key : {"set-Cookie", "X-SECRET", "x-auth-tOkEn", "X-Extra-Token"})
+    Check(row.at("response_headers").at(key) == "[REDACTED]", "response header redaction");
+  Check(mock.opened == 1 && mock.enables == 4, "duplicated CDP session");
+  const auto replay = t.Result("browser", {{"operation", "console"}, {"target_id", "two"}}).at("events");
+  Check(replay.size() == 1 && replay.front().at("text") == "replayed", "target isolation or replay");
+  Denied(t.Call("browser", {{"operation", "evaluate"}, {"expression", "large"}}), "CDP_RESULT_TOO_LARGE");
+  t.Result("browser", {{"operation", "evaluate"}, {"expression", "burst"}});
+  auto history = t.Result("browser", {{"operation", "console"}}).at("events");
+  Check(history.size() == 256 && history.front().at("text") == "4" && history.back().at("text") == "259",
+        "console eviction");
+  history = t.Result("browser", {{"operation", "network"}}).at("events");
+  Check(history.size() == 256 && history.front().at("url") == "https://app.test/4", "network eviction");
+  history = t.Result("browser", {{"operation", "network"}, {"limit", 1}}).at("events");
+  Check(history.size() == 1 && history.front().at("url") == "https://app.test/259", "network limit");
+  t.Submit(FrameType::RpcReq, 0, R"({"id":24,"method":"browser","params":{"operation":"evaluate","expression":"stall"}})");
+  const auto end = Clock::now() + 2s;
+  while (!mock.stalled && Clock::now() < end) std::this_thread::sleep_for(5ms);
+  Check(mock.stalled && !mock.failed && mock.opened == 2 && mock.enables == 8, "mock protocol");
+  const auto start = Clock::now();
+  t.runtime.Stop();
+  while (mock.closed != 2 && Clock::now() - start < 1s) std::this_thread::sleep_for(5ms);
+  Check(Clock::now() - start < 1s && mock.closed == 2, "CDP shutdown with pending evaluation");
+  std::cout << "Loopback CDP: 7 operations, session reuse, redaction, bounded history and shutdown passed\n";
 }
 
 void TestTunnelDenials(const fs::path& audit) {
@@ -816,6 +1027,7 @@ int main() {
     TestDiagnostics(tmp.dir / "audit.jsonl");
     TestLocalProbe();
     TestAllowlist();
+    TestBrowser();
     TestTunnelDenials(tmp.dir / "reject.jsonl");
     TestTunnelEcho(tmp.dir / "echo.jsonl");
     TestTunnelSessions();

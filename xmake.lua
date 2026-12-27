@@ -136,11 +136,19 @@ if (build_cli or build_agent) and not build_desktop then
     includes(path.join(source_dir, "deps/submodules/minirtc"))
 end
 
-if build_desktop or build_agent then
-    if not build_desktop then
+local runtime_dir = path.join(source_dir, "libs/agent_runtime")
+if build_desktop or build_agent or (build_cli and os.isdir(runtime_dir)) then
+    if not build_desktop and not build_cli then
         add_requires("openssl3 3.3.2", {system = false})
     end
-    local runtime_dir = path.join(source_dir, "libs/agent_runtime")
+    -- MiniRTC already requires standalone Asio and its patched WebSocket++
+    -- in every configuration above. Use those packages without re-registering.
+    local function add_cdp_packages()
+        add_packages("asio", "websocketpp")
+        if is_plat("windows") then
+            add_defines("NOMINMAX", "WIN32_LEAN_AND_MEAN")
+        end
+    end
     -- setup_platform_settings adds desktop links at project scope. Keep the
     -- agent's own link inputs identical in standalone and combined builds.
     rule("crossdesk.headless")
@@ -170,6 +178,10 @@ if build_desktop or build_agent then
         set_languages("c++17")
         add_deps("crossdesk_wire")
         add_packages("openssl3", "nlohmann_json")
+        add_cdp_packages()
+        if build_cli and not build_agent and not build_desktop then
+            set_default(false)
+        end
         add_includedirs(path.join(runtime_dir, "include"), {public = true})
         add_headerfiles(path.join(runtime_dir, "include/(*.h)"))
         add_files(path.join(runtime_dir, "src/*.cpp"))
@@ -185,6 +197,7 @@ if build_desktop or build_agent then
         set_default(false)
         add_deps("crossdesk_agent_runtime", "crossdesk_wire")
         add_packages("nlohmann_json", "openssl3")
+        add_cdp_packages()
         add_files(path.join(runtime_dir, "tests/agent_runtime_test.cpp"))
     target_end()
 end
