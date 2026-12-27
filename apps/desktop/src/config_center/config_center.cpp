@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
 #include <filesystem>
@@ -943,6 +944,13 @@ MiniRtcVideoCodec ConfigCenter::GetPreferredVideoCodec() const {
 }
 
 ConfigCenter::TURN_MODE ConfigCenter::GetTurnMode() const {
+  // Apply launch overrides at read time so saving settings preserves the INI.
+  if (const char* mode = std::getenv("CROSSDESK_TURN_MODE")) {
+    if (std::strcmp(mode, "tcp") == 0) return TURN_MODE::FORCE_TCP;
+    if (std::strcmp(mode, "udp") == 0) return TURN_MODE::FORCE_UDP;
+    if (std::strcmp(mode, "auto") == 0) return TURN_MODE::AUTO_UDP_TCP;
+    if (std::strcmp(mode, "off") == 0) return TURN_MODE::DISABLED;
+  }
   return turn_mode_;
 }
 
@@ -959,7 +967,8 @@ bool ConfigCenter::IsReceiverPaddingProbingDisabled() const {
 }
 
 bool ConfigCenter::IsForceRelay() const {
-  return turn_mode_ == TURN_MODE::FORCE_UDP || turn_mode_ == TURN_MODE::FORCE_TCP;
+  const auto mode = GetTurnMode();
+  return mode == TURN_MODE::FORCE_UDP || mode == TURN_MODE::FORCE_TCP;
 }
 
 bool ConfigCenter::IsEnableSrtp() const { return true; }

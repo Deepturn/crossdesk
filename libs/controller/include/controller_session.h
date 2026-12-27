@@ -11,6 +11,7 @@
 #include <controller_files.h>
 #include <deque>
 #include <minirtc.h>
+#include <mobile_direct_connection.h>
 #include <mutex>
 #include <map>
 #include <nlohmann/json.hpp>
@@ -53,6 +54,9 @@ private:
   std::vector<uint8_t> spare_;
   uint64_t generation_ = 0, received_ = 0, dropped_ = 0, invalid_ = 0;
 };
+enum class RoutePolicy { Auto, LanFirst, TurnTcp };
+RoutePolicy ParseRoutePolicy(const std::string &value);
+
 struct SessionOptions {
   std::string host = "api.crossdesk.cn", log_directory;
   int port = 9099, display = 0, fps = 8;
@@ -61,6 +65,8 @@ struct SessionOptions {
   bool hardware_acceleration = false;
   MiniRtcTurnMode turn_mode = MiniRtcTurnAutoUdpTcp;
   std::chrono::seconds timeout{30};
+  RoutePolicy route_policy = RoutePolicy::Auto;
+  std::string lan_hint;
 };
 // All public methods except the destructor run on one owner thread. Call Tick
 // regularly. Library callbacks only enqueue bounded events or copy one frame.
@@ -100,6 +106,7 @@ public:
   std::optional<DecodedFrame> TakeFrame(DecodedFrame *recycle = nullptr);
   nlohmann::json Status() const;
   bool Connected() const { return state_ == "connected"; }
+  bool CapabilitiesReceived() const { return capabilities_received_; }
   bool ControlEnabled() const { return control_; }
   bool PreviewAccepted() const { return preview_accepted_; }
   bool SupportsPreviewFps15() const { return fps15_; }
@@ -113,6 +120,9 @@ private:
   };
   void Enqueue(Event event) noexcept;
   void Fail(const char *reason);
+  void StartPeer(bool direct);
+  void FallbackToSignaling();
+  void CheckLiveness();
   void ClosePeers();
   MiniRtcParams Parameters();
   bool Send(const char *stream, const std::string &payload);
@@ -131,7 +141,16 @@ private:
   static void Network(const char *, size_t, MiniRtcTraversalMode,
                       const MiniRtcNetTrafficStats *, const char *, size_t,
                       void *);
+  using Time = std::chrono::steady_clock::time_point;
   SessionOptions options_;
+  mobile_controller::DirectConnection direct_;
+  bool using_direct_ = false, capabilities_received_ = false;
+  Time lan_deadline_{}, interface_check_{}, last_control_{}, next_heartbeat_{};
+  Time probe_deadline_{};
+  uint64_t probe_request_ = 0;
+  std::vector<std::string> interfaces_;
+  // Direct initialization runs on the LAN worker after StartPeer returns.
+  MiniRtcParams parameters_{};
   MiniRtcPeerPtr *peer_ = nullptr;
   std::string state_ = "idle", error_, device_, password_, client_id_;
   nlohmann::json remote_capabilities_ = nlohmann::json::object();
@@ -161,6 +180,8 @@ private:
   uint64_t callback_generation_ = 0;
   int callback_display_ = 0;
   MiniRtcNetTrafficStats network_{};
+  uint64_t bytes_sent_ = 0, bytes_received_ = 0;
+  Time network_sample_{};
   MiniRtcTraversalMode traversal_ = MiniRtcTraversalUnknown;
   LatestFrame frames_;
   bool audio_enabled_ = false;

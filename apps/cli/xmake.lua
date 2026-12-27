@@ -3,12 +3,15 @@ local controller_dir = path.join(source_dir, "libs/controller")
 local terminal_dir = path.join(source_dir, "libs/terminal")
 local minirtc_dir = path.join(source_dir, "deps/submodules/minirtc")
 
+add_requires("openssl3 3.3.2", {system = false, configs = {shared = false}})
 add_requires("spdlog 1.14.1", {system = false})
 add_requires("asio 1.32.0", "websocketpp 0.8.2", {system = false})
 add_requires("libpng v1.6.59", {system = false, configs = {shared = false}})
 if is_plat("windows") then
     add_requires("zlib 1.3.1", {system = false, configs = {shared = false}})
 end
+
+includes(path.join(controller_dir, "mobile_direct.lua"))
 
 target("crossdesk_controller")
     set_kind("static")
@@ -18,10 +21,12 @@ target("crossdesk_controller")
         path.join(minirtc_dir, "src/api"), {public = true})
     add_files(path.join(controller_dir, "src/*.cpp"))
     remove_files(path.join(controller_dir, "src/file_browser.cpp"))
-    -- Mobile targets build the device trust and direct connection helpers separately.
-    remove_files(path.join(controller_dir, "src/mobile_device_trust.cpp"))
+    add_mobile_direct_connection(source_dir)
+    if is_plat("windows") then
+        add_defines("NOMINMAX", "WIN32_LEAN_AND_MEAN")
+        add_syslinks("iphlpapi", {public = true})
+    end
     remove_files(path.join(controller_dir, "src/mobile_game_layout.cpp"))
-    remove_files(path.join(controller_dir, "src/mobile_direct_connection.cpp"))
 target_end()
 
 target("crossdesk_terminal")

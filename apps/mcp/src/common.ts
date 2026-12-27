@@ -54,6 +54,14 @@ export const browserLaunch = z.enum(["auto", "system", "host"]);
 export type BrowserLaunch = z.infer<typeof browserLaunch>;
 export const turnMode = z.enum(["auto", "udp", "tcp"]);
 export type TurnMode = z.infer<typeof turnMode>;
+export const videoMode = z.enum(["live", "paused", "ai_throttle"]);
+export const connectionOptions = z.object({
+  video_mode: videoMode.optional(),
+  route_policy: z.enum(["auto", "lan-first", "turn-tcp"]).optional(),
+  lan_hint: z.string().min(1).max(260).regex(/^[a-zA-Z0-9.:%\[\]_-]+$/).optional()
+    .describe("Trusted HOST[:PORT] (default 52888). Saved credentials require a matching local --lan-hint."),
+});
+export type ConnectionOptions = z.infer<typeof connectionOptions>;
 export const videoOptions = z.strictObject({
   decode_path: z.enum(["browser", "minirtc"]).default("browser"),
   decoder: z.enum(["auto", "software"]).default("auto"),
@@ -181,6 +189,7 @@ export const screenshot = z.strictObject({
   timeout_ms: z.int().min(0).max(5000).optional(),
 });
 export const uiConnect = z.strictObject({
+  ...connectionOptions.shape,
   device_alias: alias.optional(),
   device_id: z
     .string()

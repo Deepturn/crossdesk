@@ -5,12 +5,33 @@
 #include <cstdio>
 #include <cstring>
 #include <display_stream_id.h>
+#include <lan_identity.h>
 #include <preview_subscription.h>
 #include <stdexcept>
 #include <stream_names.h>
 
 namespace crossdesk {
 using nlohmann::json;
+using Clock = std::chrono::steady_clock;
+using namespace std::chrono_literals;
+
+RoutePolicy ParseRoutePolicy(const std::string &value) {
+  if (value == "auto") return RoutePolicy::Auto;
+  if (value == "lan-first") return RoutePolicy::LanFirst;
+  if (value == "turn-tcp") return RoutePolicy::TurnTcp;
+  throw std::invalid_argument("INVALID_ROUTE_POLICY");
+}
+
+namespace {
+std::vector<std::string> LocalAddresses() {
+  std::vector<std::string> addresses;
+  // Already sorted and deduplicated by getifaddrs/GetAdaptersAddresses wrapper.
+  for (const auto &entry : lan::LocalIpInterfaces())
+    addresses.push_back(entry.address);
+  return addresses;
+}
+} // namespace
+
 ControllerSession::~ControllerSession() { Disconnect(); }
 void ControllerSession::Enqueue(Event e) noexcept {
   try {
@@ -36,12 +57,17 @@ void ControllerSession::Signal(MiniRtcSignalStatus s, const char *id, size_t n,
 void ControllerSession::Connection(MiniRtcConnectionStatus s, const char *, size_t,
                                    void *p) {
   auto &session = *static_cast<ControllerSession *>(p);
-  session.Enqueue({1, s, {}});
+  // Only the authenticated LAN manager may publish direct readiness.
+  if (!session.direct_.Status(s)) session.Enqueue({1, s, {}});
 }
 void ControllerSession::Data(const char *data, size_t n, const char *, size_t,
                              const char *stream, size_t sn, void *p) {
   auto &session = *static_cast<ControllerSession *>(p);
   try {
+    if (data && n) {
+      std::lock_guard lock(session.mutex_);
+      session.bytes_received_ += n;
+    }
     if (data && n && n <= 256 * 1024 && stream && sn < 64) {
       const std::string_view source(stream, sn);
       if (source == kFileStream || source == kFileFeedbackStream) {
@@ -79,6 +105,15 @@ void ControllerSession::Network(const char *, size_t, MiniRtcTraversalMode mode,
   auto &session = *static_cast<ControllerSession *>(p);
   if (stats) {
     std::lock_guard lock(session.mutex_);
+    // Count data payloads exactly. MiniRTC only supplies rates for compressed
+    // media, so estimate those bytes over the reporting interval.
+    const auto now = Clock::now();
+    const double seconds = std::chrono::duration<double>(now - session.network_sample_).count();
+    session.network_sample_ = now;
+    session.bytes_received_ += uint64_t(seconds / 8 *
+        (double(stats->video_inbound_stats.bitrate) + stats->audio_inbound_stats.bitrate));
+    session.bytes_sent_ += uint64_t(seconds / 8 *
+        (double(stats->video_outbound_stats.bitrate) + stats->audio_outbound_stats.bitrate));
     session.network_ = *stats;
     session.traversal_ = mode;
   }
@@ -93,7 +128,7 @@ MiniRtcParams ControllerSession::Parameters() {
   p.hardware_acceleration = options_.hardware_acceleration;
   p.native_video_output = true;
   p.av1_encoding = false;
-  p.turn_mode = options_.turn_mode;
+  p.turn_mode = using_direct_ ? MiniRtcTurnDisabled : options_.turn_mode;
   p.enable_srtp = true;
   p.video_content_type = MiniRtcVideoContentType::ScreenContent;
   p.video_quality = MiniRtcVideoQualityLow;
@@ -128,7 +163,11 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
   options_ = std::move(options);
   device_ = std::move(device);
   password_ = std::move(password);
-  state_ = "registering";
+  if (options_.route_policy == RoutePolicy::TurnTcp)
+    options_.turn_mode = MiniRtcTurnForceTcp;
+  capabilities_received_ = false;
+  probe_request_ = 0;
+  probe_deadline_ = {};
   error_.clear();
   remote_capabilities_ = json::object();
   remote_results_.clear();
@@ -142,30 +181,41 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
       false;
   preview_request_ = preview_ack_ = 0;
   preview_accepted_ = false;
-  deadline_ = std::chrono::steady_clock::now() + options_.timeout;
+  client_id_.clear();
+  InitializeControllerDiagnostics(options_.log_directory);
+  StartPeer(options_.route_policy == RoutePolicy::LanFirst && !options_.lan_hint.empty());
+}
+
+void ControllerSession::StartPeer(bool direct) {
+  using_direct_ = direct;
+  state_ = direct ? "connecting" : "registering";
+  deadline_ = Clock::now() + options_.timeout;
+  lan_deadline_ = Clock::now() + 1500ms;
   {
     std::lock_guard lock(mutex_);
     stopping_ = false;
     overflow_ = false;
     events_.clear();
     network_ = {};
+    bytes_sent_ = bytes_received_ = 0;
+    network_sample_ = Clock::now();
     traversal_ = MiniRtcTraversalUnknown;
     callback_generation_ = ++generation_;
     callback_display_ = options_.display;
     frames_.Reset(generation_);
   }
-  // The server assigns a temporary controller identity on this connection.
-  // Never register a desktop identity or persist local credentials.
-  client_id_.clear();
-  InitializeControllerDiagnostics(options_.log_directory);
-  const char *turn_policy = "auto";
-  if (options_.turn_mode == MiniRtcTurnForceTcp) turn_policy = "force_tcp";
-  if (options_.turn_mode == MiniRtcTurnForceUdp) turn_policy = "force_udp";
-  WriteControllerDiagnostic(std::string("Session registering; TURN policy: ") +
-                            turn_policy);
-  auto p = Parameters();
-  peer_ = MiniRtcCreatePeer(&p);
+  if (direct) {
+    WriteControllerDiagnostic("Attempting LAN direct");
+  } else {
+    const char *turn_policy = "auto";
+    if (options_.turn_mode == MiniRtcTurnForceTcp) turn_policy = "force_tcp";
+    if (options_.turn_mode == MiniRtcTurnForceUdp) turn_policy = "force_udp";
+    WriteControllerDiagnostic(std::string("Session registering; TURN policy: ") + turn_policy);
+  }
+  parameters_ = Parameters();
+  peer_ = MiniRtcCreatePeer(&parameters_);
   if (!peer_) {
+    if (direct) return FallbackToSignaling();
     Fail("media_initialization_failed");
     return;
   }
@@ -176,19 +226,77 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
   MiniRtcAddDataStream(peer_, web_clipboard::kStream, true);
   MiniRtcAddDataStream(peer_, kFileStream, true);
   MiniRtcAddDataStream(peer_, kFileFeedbackStream, true);
-  if (MiniRtcInit(peer_) != 0)
+  if (direct) {
+    if (!direct_.Start(peer_, options_.lan_hint, password_, {}, false,
+                       [this](MiniRtcConnectionStatus status, const std::string &) {
+                         Enqueue({1, status, {}});
+                       }))
+      FallbackToSignaling();
+  } else if (MiniRtcInit(peer_) != 0)
     Fail("media_initialization_failed");
 }
+
+void ControllerSession::FallbackToSignaling() {
+  WriteControllerDiagnostic("LAN direct timeout/failed, falling back to signaling + TURN");
+  // A direct peer cannot be initialized for signaling. Drain its callbacks
+  // before reusing the owner, keeping the password only for this fallback.
+  direct_.Stop();
+  if (peer_) MiniRtcDestroyPeer(&peer_);
+  options_.turn_mode = MiniRtcTurnForceTcp;
+  StartPeer(false);
+}
+
+void ControllerSession::CheckLiveness() {
+  const auto now = Clock::now();
+  if (probe_request_ && TakeRemoteResult(probe_request_)) {
+    probe_request_ = 0;
+    probe_deadline_ = {};
+  }
+  if ((probe_deadline_ != Time{} && now >= probe_deadline_) ||
+      (capabilities_received_ && now - last_control_ >= 15s))
+    return Fail("connection_lost");
+
+  bool changed = false;
+  if (now >= interface_check_) {
+    interface_check_ = now + 2s;
+    auto current = LocalAddresses();
+    if (current != interfaces_) {
+      interfaces_ = std::move(current);
+      WriteControllerDiagnostic("Local network interfaces changed");
+      changed = true;
+    }
+  }
+  // Keep the route probe distinct from an older in-flight heartbeat. A late
+  // reply to the latter must not certify the new path or extend its deadline.
+  if (probe_deadline_ != Time{}) return;
+  if (changed)
+    probe_deadline_ = now + 4s;
+  else if (!capabilities_received_ || now < next_heartbeat_ || now - last_control_ < 5s)
+    return;
+  if (probe_request_) ForgetRemoteRequest(probe_request_);
+  probe_request_ = RequestRemote("capabilities");
+  next_heartbeat_ = now + 5s;
+}
+
 void ControllerSession::Tick() {
+  if (Finished() || state_ == "idle") return;
   std::deque<Event> pending;
   bool overflow;
   {
     std::lock_guard lock(mutex_);
+    // A direct peer can send its initial display info just before the LAN
+    // manager posts its authenticated connection event. Deliver that event first.
+    if (using_direct_ && !Connected() && !overflow_ && Clock::now() < lan_deadline_) {
+      const auto it = std::find_if(events_.begin(), events_.end(),
+                                   [](const Event &e) { return e.kind == 1; });
+      if (it == events_.end()) return;
+      std::rotate(events_.begin(), it, std::next(it));
+    }
     pending.swap(events_);
     overflow = overflow_;
   }
-  if (Finished() || state_ == "idle")
-    return;
+  if (using_direct_ && !Connected() && (overflow || Clock::now() >= lan_deadline_))
+    return FallbackToSignaling();
   if (overflow) {
     Fail("control_event_overflow");
     return;
@@ -202,6 +310,8 @@ void ControllerSession::Tick() {
       break;
     if (e.kind == 0) {
       WriteControllerDiagnostic("Signal status: " + std::to_string(e.code));
+      if (using_direct_) continue;
+      if (Connected() && e.code != MiniRtcSignalConnected) return Fail("connection_lost");
       if (e.code == MiniRtcSignalTlsCertError) {
         Fail("tls_certificate_error");
         break;
@@ -239,8 +349,20 @@ void ControllerSession::Tick() {
       }
     } else if (e.kind == 1) {
       WriteControllerDiagnostic("Connection status: " + std::to_string(e.code) + " (session " + state_ + ")");
+      if (using_direct_ && !Connected() && e.code != MiniRtcConnectionConnected)
+        return FallbackToSignaling();
       if (e.code == MiniRtcConnectionConnected && !Connected()) {
         state_ = "connected";
+        if (using_direct_) {
+          std::fill(password_.begin(), password_.end(), '\0');
+          password_.clear();
+          WriteControllerDiagnostic("LAN direct connected");
+        }
+        last_control_ = Clock::now();
+        { std::lock_guard lock(mutex_); network_sample_ = last_control_; }
+        interfaces_ = LocalAddresses();
+        interface_check_ = last_control_ + 2s;
+        next_heartbeat_ = last_control_ + 5s;
         auto hello = MakeHostInformation("CrossDesk CLI", {}, false);
         Send(kControlStream, hello.to_json());
         FreeRemoteAction(hello);
@@ -257,6 +379,8 @@ void ControllerSession::Tick() {
         Fail("device_offline_or_unavailable");
       else if (e.code == MiniRtcConnectionFailed)
         Fail(Connected() ? "connection_lost" : "connection_failed");
+      else if (e.code == MiniRtcConnectionDisconnected && Connected())
+        Fail("connection_lost");
       else if (e.code == MiniRtcConnectionClosed || e.code == MiniRtcConnectionDisconnected)
         Fail("remote_disconnected");
     } else if ((e.kind == 4 || e.kind == 5) && Connected()) {
@@ -283,6 +407,7 @@ void ControllerSession::Tick() {
       auto j = ParseBoundedJson(e.data);
       if (!j.is_object())
         continue;
+      last_control_ = Clock::now();
       if (j.value("type", json{}) == "file_browser") {
         if (files_) files_->Message(std::move(j));
         continue;
@@ -295,15 +420,17 @@ void ControllerSession::Tick() {
         if (found != remote_results_.end()) {
           found->second = j;
           if (id == capability_request_) {
-            if (j.value("ok", json{}) == true && j.value("result", json{}).is_object())
+            if (j.value("ok", json{}) == true && j.value("result", json{}).is_object()) {
               remote_capabilities_ = j["result"];
+              capabilities_received_ = true;
+              if (!options_.fps && !preview_request_) Preview();
+            }
             if (remote_capabilities_.value("clipboard", json{}) == true)
               Send(web_clipboard::kStream, web_clipboard::Frame(
                   web_clipboard::kHello, 0, web_clipboard::kVersion));
             if (remote_capabilities_.value("files", json{}) == true)
               files_ = std::make_unique<ControllerFiles>([this](const char *stream, const std::string &data) {
-                if (!peer_ || !Connected()) return false;
-                return MiniRtcSendReliableDataFrame(peer_, data.data(), data.size(), stream) == 0;
+                return Send(stream, data);
               });
             remote_results_.erase(found);
           }
@@ -333,7 +460,7 @@ void ControllerSession::Tick() {
         high_frame_rate_ = a.i.supports_high_frame_rate;
         bandwidth_ = a.i.supports_deskhub_bandwidth;
         text_supported_ = a.i.supports_text_input;
-        if (!SelectDisplay(options_.display))
+        if (!displays_.empty() && !SelectDisplay(options_.display))
           Fail("display_not_available");
         else
           Preview();
@@ -341,12 +468,16 @@ void ControllerSession::Tick() {
       FreeRemoteAction(a);
     }
   }
+  if (Connected()) CheckLiveness();
   if (files_) files_->Tick();
 }
 bool ControllerSession::Send(const char *stream, const std::string &payload) {
-  return peer_ && Connected() && !payload.empty() &&
-         MiniRtcSendReliableDataFrame(peer_, payload.data(), payload.size(), stream) ==
-             0;
+  if (!peer_ || !Connected() || payload.empty() ||
+      MiniRtcSendReliableDataFrame(peer_, payload.data(), payload.size(), stream) != 0)
+    return false;
+  std::lock_guard lock(mutex_);
+  bytes_sent_ += payload.size();
+  return true;
 }
 void ControllerSession::ClosePeers() {
   files_.reset();
@@ -359,10 +490,12 @@ void ControllerSession::ClosePeers() {
     callback_generation_ = ++generation_;
     frames_.Reset(generation_);
   }
+  if (using_direct_) direct_.Stop();
   if (peer_) {
-    MiniRtcLeaveConnection(peer_, device_.c_str());
+    if (!using_direct_) MiniRtcLeaveConnection(peer_, device_.c_str());
     MiniRtcDestroyPeer(&peer_);
   }
+  using_direct_ = false;
   std::fill(password_.begin(), password_.end(), '\0');
   password_.clear();
 }
@@ -424,7 +557,10 @@ void ControllerSession::SetPreview(int fps, int w, int h, int quality,
   Preview();
 }
 void ControllerSession::Preview() {
-  if (!Connected() || !preview_supported_)
+  const bool headless_pause = !options_.fps &&
+      (remote_capabilities_.value("video", json{}) == false ||
+       remote_capabilities_.value("headless", json{}) == true);
+  if (!Connected() || (!preview_supported_ && !headless_pause))
     return;
   PreviewSubscription s;
   s.request_id = ++preview_request_;
@@ -533,6 +669,15 @@ json ControllerSession::Status() const {
                   {"right", displays_[i].right}, {"bottom", displays_[i].bottom}});
   std::lock_guard lock(mutex_);
   return {{"state", state_},
+          {"active_route", !Connected() ? "unknown" : using_direct_ ? "lan_direct"
+              : traversal_ == MiniRtcTraversalRelay ? "relay"
+              : traversal_ == MiniRtcTraversalP2P ? "p2p" : "unknown"},
+          {"rtt_ms", network_.rtt_ms},
+          {"video_kbps", network_.video_inbound_stats.bitrate / 1000.0},
+          {"data_kbps", (double(network_.data_inbound_stats.bitrate) +
+                         network_.data_outbound_stats.bitrate) / 1000.0},
+          {"bytes_sent", bytes_sent_},
+          {"bytes_received", bytes_received_},
           {"client_id", client_id_},
           {"error", error_},
           {"generation", generation_},

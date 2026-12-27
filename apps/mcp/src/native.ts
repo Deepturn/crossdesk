@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import type { Writable } from "node:stream";
-import { Failure, type Data, type TurnMode, type VideoOptions } from "./common.js";
+import { Failure, type Data, type ConnectionOptions, type TurnMode, type VideoOptions } from "./common.js";
 
 export const NATIVE_VERSION = "0.2.0";
 const run = promisify(execFile);
@@ -111,7 +111,8 @@ export class NativeClient {
   private closing?: Promise<void>;
   constructor(binary: string, server: string, port: number, logs: string,
     readonly videoOptions: VideoOptions = { decode_path: "browser", decoder: "auto" },
-    turnMode: TurnMode = "auto") {
+    turnMode: TurnMode = "auto",
+    readonly connection: ConnectionOptions = {}) {
     this.child = spawn(
       binary,
       [
@@ -127,6 +128,8 @@ export class NativeClient {
         "--log-dir",
         logs,
         ...(turnMode === "auto" ? [] : ["--turn-mode", turnMode]),
+        ...(connection.route_policy ? ["--route-policy", connection.route_policy] : []),
+        ...(connection.lan_hint ? ["--lan-hint", connection.lan_hint] : []),
       ],
       {
         stdio: ["pipe", "pipe", "ignore", "pipe"],
@@ -172,7 +175,9 @@ export class NativeClient {
     const secret = Buffer.from(password + "\n");
     password = "";
     (this.child.stdio[3] as Writable).end(secret, () => secret.fill(0));
-    return this.request("connect", { device, mode, display, ...this.videoOptions }, 7000, signal);
+    return this.request("connect", {
+      device, mode, display, ...this.videoOptions, video_mode: this.connection.video_mode,
+    }, 7000, signal);
   }
   request(
     method: string,
