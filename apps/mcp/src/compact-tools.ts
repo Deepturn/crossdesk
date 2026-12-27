@@ -4,47 +4,87 @@ import { action, actionWait, alias, connectionOptions, Failure, failure, id, mod
 import type { Sessions } from "./sessions.js";
 
 const path = z.string().min(1).max(4096).refine((s) => !s.includes("\0"));
+const hostname = z.string().min(1).max(253).regex(/^[a-zA-Z0-9._:-]+$/);
 const port = z.int().min(1).max(65535);
 const text = z.string().min(1).max(32768).refine((s) => !s.includes("\0"));
 export const execCommand = z.strictObject({
-  session_id: id, operation_id: id, command: text, cwd: path.optional(),
-  timeout_ms: z.int().min(1).max(3600000).optional(),
+  session_id: id, operation_id: id, command: text.refine((s) => !!s.trim()), cwd: path.optional(),
+  mode: z.enum(["diagnostic", "exec"]).optional(), timeout_ms: z.int().min(1).max(3600000).optional(),
 });
 export const execStatus = z.strictObject({
-  session_id: id, operation_id: id, operation: z.enum(["status", "output", "cancel"]).default("status"),
+  session_id: id, operation_id: id.optional(), job_id: id.optional(),
+  operation: z.enum(["status", "output", "cancel"]).default("status"),
   offset: z.int().nonnegative().optional(), limit: z.int().positive().max(65536).optional(),
-});
+}).refine((p) => !!p.job_id !== !!p.operation_id &&
+  (p.operation === "output" || (p.offset === undefined && p.limit === undefined)));
+
+const line = z.int().positive().max(2147483647);
+const fsFields = {
+  list: ["path", "request_id", "offset"],
+  read_lines: ["path", "start_line", "end_line", "limit"],
+  tail: ["path", "lines", "limit"],
+  grep: ["path", "pattern", "regex", "case_sensitive", "max_matches", "limit"],
+  stat: ["path"], sha256: ["path"],
+  patch: ["path", "operation_id", "target", "replacement", "patch", "dry_run", "expected_sha256"],
+  rollback: ["path", "operation_id", "backup_path"],
+  upload: ["operation_id", "paths", "destination"], download: ["operation_id", "paths", "destination"],
+  transfer_status: ["operation_id", "offset"], transfer_cancel: ["operation_id"],
+};
 export const fsOp = z.strictObject({
   session_id: id,
   operation: z.enum(["list", "read_lines", "tail", "grep", "stat", "sha256", "patch", "rollback",
     "upload", "download", "transfer_status", "transfer_cancel"]),
   path: path.optional(), operation_id: id.optional(),
-  start_line: z.int().positive().optional(), limit: z.int().positive().max(4096).optional(),
-  pattern: text.optional(), patch: text.optional(), expected_sha256: z.string().regex(/^[a-f\d]{64}$/i).optional(),
+  start_line: line.optional(), end_line: line.optional(), limit: line.optional(), lines: line.max(1000).optional(),
+  pattern: text.optional(), regex: z.boolean().optional(), case_sensitive: z.boolean().optional(),
+  max_matches: line.max(200).optional(), target: text.optional(),
+  replacement: z.string().max(32768).refine((s) => !s.includes("\0")).optional(),
+  patch: text.optional(), dry_run: z.boolean().optional(), backup_path: path.optional(),
+  expected_sha256: z.string().regex(/^[a-f\d]{64}$/i).optional(),
   paths: z.array(path).min(1).max(256).optional(), destination: path.optional(),
   request_id: z.int().min(1).max(4294967295).optional(), offset: z.int().nonnegative().optional(),
 }).refine((p) => {
-  switch (p.operation) {
+  const { session_id, operation, ...fields } = p;
+  if (Object.keys(fields).some((k) => !fsFields[operation].includes(k))) return false;
+  switch (operation) {
     case "list": return true;
     case "upload": case "download": return !!(p.operation_id && p.paths && p.destination);
-    case "transfer_status": case "transfer_cancel": case "rollback": return !!p.operation_id;
-    case "patch": return !!(p.operation_id && p.path && p.patch);
-    case "grep": return !!(p.path && p.pattern);
+    case "transfer_status": case "transfer_cancel": return !!p.operation_id;
+    case "rollback": return !!(p.operation_id && p.path && p.backup_path);
+    case "patch": return !!(p.operation_id && p.path && p.target) &&
+      (p.replacement !== undefined) !== (p.patch !== undefined);
+    case "grep": return !!(p.path && p.pattern) && (!p.limit || (!p.max_matches && p.limit <= 200));
+    case "tail": return !!p.path && (!p.limit || (!p.lines && p.limit <= 1000));
+    case "read_lines": {
+      const start = p.start_line ?? 1;
+      const end = p.end_line ?? start + (p.limit ?? 1) - 1;
+      return !!p.path && !(p.end_line && p.limit) && end >= start && end < start + 500 && end <= 2147483647;
+    }
     default: return !!p.path;
   }
 });
 export const tunnelOp = z.strictObject({
   session_id: id, operation: z.enum(["open_forward", "open_socks5", "close", "list"]),
-  target_host: z.string().min(1).max(253).optional(), target_port: port.optional(),
-  local_port: port.optional(), tunnel_id: id.optional(),
-}).refine((p) => p.operation === "open_forward" ? !!(p.target_host && p.target_port)
-  : p.operation !== "close" || !!p.tunnel_id);
-export const vpnHealth = z.strictObject({ session_id: id });
+  target_host: hostname.optional(), target_port: port.optional(),
+  local_port: z.int().min(0).max(65535).optional(), tunnel_id: id.optional(), auto_wake: z.boolean().optional(),
+}).refine((p) => {
+  if (p.operation === "open_forward") return !!(p.target_host && p.target_port);
+  if (p.target_host || p.target_port) return false;
+  if (p.operation === "open_socks5") return true;
+  return p.local_port === undefined && p.auto_wake === undefined && !!p.tunnel_id === (p.operation === "close");
+});
+export const vpnHealth = z.strictObject({
+  session_id: id, auto_wake: z.boolean().optional(), process_name: path.optional(),
+  check_route_cidr: z.string().max(64).regex(/^[0-9a-fA-F:.]+\/\d{1,3}$/).optional(),
+  probe_host: hostname.optional(), probe_port: port.optional(),
+});
 export const browserOp = z.strictObject({
   session_id: id, operation: z.enum(["tabs", "snapshot", "click", "fill", "evaluate", "console", "network"]),
-  tab_id: id.optional(), selector: text.optional(), value: z.string().max(16384).optional(),
+  tab_id: id.optional(), target_id: id.optional(), port: port.optional(),
+  selector: text.optional(), value: z.string().max(16384).optional(),
   expression: text.optional(), limit: z.int().positive().max(1024).optional(),
 }).refine((p) => {
+  if (p.tab_id && p.target_id) return false;
   switch (p.operation) {
     case "click": return !!p.selector;
     case "fill": return !!p.selector && p.value !== undefined;
@@ -73,7 +113,14 @@ export function inputSchema(schema: z.ZodType, slim = false): Tool["inputSchema"
       // The full catalog repeats these constraints across 37 tools.
       // Only trim discovery metadata. Every call still parses the original schema.
       if (slim) {
-        if (typeof jsonSchema.default === "number" || jsonSchema.default === "") delete jsonSchema.default;
+        delete jsonSchema.default;
+        if (jsonSchema.enum) delete jsonSchema.type;
+        // Describe repeated point objects once, as for screenshot regions.
+        if (jsonSchema.properties?.display_index && jsonSchema.properties.x && jsonSchema.properties.y) {
+          delete jsonSchema.properties;
+          delete jsonSchema.required;
+          jsonSchema.description = "Point {display_index,x,y}.";
+        }
         delete jsonSchema.additionalProperties;
         delete jsonSchema.exclusiveMinimum;
         delete jsonSchema.minItems;
@@ -94,9 +141,9 @@ export function inputSchema(schema: z.ZodType, slim = false): Tool["inputSchema"
       const desktopAction = zodSchema instanceof z.ZodDiscriminatedUnion && zodSchema.def.discriminator === "operation";
       if (zodSchema === action || zodSchema === actionWait || desktopAction) {
         const description = zodSchema === action
-          ? "type: move/click/double_click/mouse_down/mouse_up(x,y,button?), scroll(x,y,direction,ticks?), drag(path:[{x,y}]), key_press/key_down/key_up(key), hotkey(keys), semantic_hotkey(action: copy/paste/cut/select_all/undo/redo/find/save/close_tab/new_tab), type_text(text), sequence(actions[1..8],interval_ms?). No holds or nesting in sequences. Uppercase keys like ENTER, F1, CTRL. Optional modifiers on click, move, drag, scroll and key_press."
+          ? "type move/click/double_click/mouse_down/mouse_up(x,y,button?), scroll(x,y,direction,ticks?), drag(path:[{x,y}]), key_press/key_down/key_up(key), hotkey(keys), semantic_hotkey(action), type_text(text), sequence(actions[1..8],interval_ms?). Uppercase keys. No holds/nesting in sequences."
           : zodSchema === actionWait
-          ? "condition: changed/stable (observation_id,stable_ms) or ui (text or role,pid). Optional timeout_ms up to 5000."
+          ? "condition changed/stable(observation_id,stable_ms) or ui(text/role,pid), timeout_ms<=5000."
           : "operation: activate/press/focus/set_value(snapshot_id,element_id; set_value needs value), launch(application), open_url(url: HTTP/S).";
         for (const key of Object.keys(jsonSchema)) delete jsonSchema[key];
         Object.assign(jsonSchema, { type: "object", description });
@@ -104,6 +151,11 @@ export function inputSchema(schema: z.ZodType, slim = false): Tool["inputSchema"
     },
   }) as Tool["inputSchema"];
   delete result.$schema;
+  // Keep legacy aliases callable without advertising two names per argument.
+  if (slim && result.properties) {
+    if (schema === browserOp) delete result.properties.tab_id;
+    if (schema === fsOp) delete result.properties.patch;
+  }
   return result;
 }
 
@@ -119,14 +171,14 @@ export function compactTools(
   // Flatten the common fields for discovery, then dispatch to exactly one full validator.
   function group(name: string, description: string, routes: Record<string, Route>, sessionRequired = true): Definition {
     const schema = z.looseObject({ operation: z.enum(Object.keys(routes)) });
-    const listing = inputSchema(schema);
+    const listing = inputSchema(schema, true);
     listing.additionalProperties = false;
     if (sessionRequired) listing.required = ["operation", "session_id"];
     const targetOf = (route: Route) => typeof route === "string" ? get(route)
       : Array.isArray(route) ? get(route[0]) : route;
     const targets = Object.values(routes).map(targetOf);
     for (const target of new Set(targets)) {
-      const { operation, ...fields } = inputSchema(target.schema).properties ?? {};
+      const { operation, ...fields } = inputSchema(target.schema, true).properties ?? {};
       for (const [key, field] of Object.entries(fields)) {
         const previous = listing.properties![key] as Data | undefined;
         const next = field as Data;

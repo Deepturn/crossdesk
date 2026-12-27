@@ -1,10 +1,87 @@
 #include "desktop_automation.h"
 
 #include <algorithm>
+#include <cctype>
 #include <stdexcept>
+#if defined(__APPLE__)
+#include <ApplicationServices/ApplicationServices.h>
+#elif defined(_WIN32)
+#include <Windows.h>
+#include <UIAutomation.h>
+#include <wrl/client.h>
+#endif
 
 namespace crossdesk {
 using nlohmann::json;
+namespace {
+// AX and UIA tree providers expose native bounds but no focused flag. Look
+// up keyboard focus once and accept only an unambiguous match in this tree.
+json FocusedBounds(int pid) {
+#if defined(__APPLE__)
+  auto system = AXUIElementCreateSystemWide();
+  if (!system) return {};
+  AXUIElementSetMessagingTimeout(system, 0.1f);
+  CFTypeRef focused = nullptr;
+  AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute, &focused);
+  CFRelease(system);
+  if (!focused) return {};
+  auto element = static_cast<AXUIElementRef>(focused);
+  pid_t owner = 0;
+  CFTypeRef position = nullptr, size = nullptr;
+  CGPoint point{};
+  CGSize extent{};
+  if (CFGetTypeID(focused) == AXUIElementGetTypeID() &&
+      (!pid || (AXUIElementGetPid(element, &owner) == kAXErrorSuccess && owner == pid))) {
+    AXUIElementSetMessagingTimeout(element, 0.1f);
+    AXUIElementCopyAttributeValue(element, kAXPositionAttribute, &position);
+    AXUIElementCopyAttributeValue(element, kAXSizeAttribute, &size);
+  }
+  const bool valid = position && size && CFGetTypeID(position) == AXValueGetTypeID() &&
+      CFGetTypeID(size) == AXValueGetTypeID() &&
+      AXValueGetValue(static_cast<AXValueRef>(position), kAXValueTypeCGPoint, &point) &&
+      AXValueGetValue(static_cast<AXValueRef>(size), kAXValueTypeCGSize, &extent);
+  if (position) CFRelease(position);
+  if (size) CFRelease(size);
+  CFRelease(focused);
+  if (valid && extent.width > 0 && extent.height > 0)
+    return {{"x", point.x}, {"y", point.y}, {"width", extent.width}, {"height", extent.height}};
+#elif defined(_WIN32)
+  // DesktopTree has already initialized the UI automation apartment.
+  Microsoft::WRL::ComPtr<IUIAutomation> automation;
+  Microsoft::WRL::ComPtr<IUIAutomationElement> element;
+  RECT bounds{};
+  int owner = 0;
+  if (SUCCEEDED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                                 IID_PPV_ARGS(&automation))) &&
+      SUCCEEDED(automation->GetFocusedElement(&element)) && element &&
+      (!pid || (SUCCEEDED(element->get_CurrentProcessId(&owner)) && owner == pid)) &&
+      SUCCEEDED(element->get_CurrentBoundingRectangle(&bounds)) &&
+      bounds.right > bounds.left && bounds.bottom > bounds.top)
+    return {{"x", bounds.left}, {"y", bounds.top}, {"width", bounds.right - bounds.left},
+            {"height", bounds.bottom - bounds.top}};
+#else
+  (void)pid;
+#endif
+  return {};
+}
+
+void MarkFocus(DesktopSnapshot& source, int pid) {
+  if (std::any_of(source.items.begin(), source.items.end(),
+                  [](const auto& e) { return e.data.contains("focused"); })) return;
+  const auto bounds = FocusedBounds(pid);
+  DesktopItem* match = nullptr;
+  if (!bounds.is_null()) {
+    for (auto& entry : source.items) {
+      if (entry.data.value("bounds", json{}) != bounds) continue;
+      if (match) { source.truncated = true; return; }
+      match = &entry;
+    }
+  }
+  if (match) match->data["focused"] = true;
+  else source.truncated = true;
+}
+} // namespace
+
 std::string DesktopText(std::string text, size_t limit) {
   if (text.size() > limit) {
     while (limit && (static_cast<unsigned char>(text[limit]) & 0xc0) == 0x80) --limit;
@@ -44,21 +121,67 @@ json DesktopAutomation::Execute(const std::string& owner, const json& request) {
     const int pid = request.value("pid", 0);
     if (limit < 1 || limit > 128 || depth < 0 || depth > 16 || pid < 0)
       throw std::invalid_argument("INVALID_ARGUMENT");
-    DesktopSnapshot content;
-    if (operation == "windows") content = DesktopWindows();
+    const bool focused = request.value("focused_only", false);
+    const bool sensitive = request.value("case_sensitive", false);
+    const auto normalize = [sensitive](std::string text) {
+      if (!sensitive)
+        for (char& ch : text) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+      return text;
+    };
+    const auto role = normalize(request.value("role_filter", ""));
+    const auto text = normalize(request.value("text_contains", ""));
+    const auto title = normalize(request.value("window_title_contains", ""));
+    const bool filtered = focused || !role.empty() || !text.empty() || !title.empty();
+    // Providers have their own time/depth limits. Give filtered traversals a
+    // larger, bounded search budget independent of the returned snapshot.
+    const int scan = filtered ? 4096 : limit;
+    DesktopSnapshot source;
+    if (operation == "windows") source = DesktopWindows();
     else if (found != snapshots_.end()) {
       if (!item.inspect) throw std::invalid_argument("UNSUPPORTED_OPERATION");
-      content = item.inspect(limit, depth);
-    } else content = DesktopTree(pid, limit, depth);
+      source = item.inspect(scan, depth);
+    } else source = DesktopTree(pid, scan, depth);
+    if (focused && operation == "tree")
+      MarkFocus(source, item.data.is_object() ? item.data.value("pid", pid) : pid);
+    DesktopSnapshot content;
+    content.truncated = source.truncated;
     json elements = json::array();
     size_t bytes = 0;
-    for (size_t index = 0; index < content.items.size(); ++index) {
-      auto data = content.items[index].data;
-      data["element_id"] = index;
-      bytes += data.dump(-1, ' ', false, json::error_handler_t::replace).size();
-      if (bytes > 48000 || index >= 128) { content.truncated = true; content.items.resize(index); break; }
-      elements.push_back(std::move(data));
+    std::vector<int> parents(source.items.size(), -1);
+    std::vector<std::string> titles(source.items.size());
+    for (size_t index = 0; index < source.items.size(); ++index) {
+      auto& entry = source.items[index];
+      auto& data = entry.data;
+      const int parent = data.value("parent", -1);
+      const bool child = parent >= 0 && size_t(parent) < index;
+      if (child) parents[index] = parents[parent];
+      const auto name = data.value("name", "");
+      const auto type = data.value("role", "");
+      const bool window = operation == "windows" || type == "window" || type == "AXWindow" ||
+                          type == "frame" || type == "dialog";
+      if (!title.empty()) {
+        const auto inherited = child ? titles[parent] :
+            (item.data.is_object() ? item.data.value("name", name) : name);
+        titles[index] = data.value("window_title", window ? name : inherited);
+      }
+      if (focused && !data.value("focused", false) &&
+          !(operation == "windows" && data.value("foreground", false))) continue;
+      if (pid && operation == "windows" && data.value("pid", 0) != pid) continue;
+      if (!role.empty() && normalize(type) != role) continue;
+      if (!text.empty() && normalize(name + " " + data.value("value", "")).find(text) == std::string::npos) continue;
+      if (!title.empty() && normalize(titles[index]).find(title) == std::string::npos) continue;
+      // IDs and parent links refer to retained, actionable elements only.
+      if (data.contains("parent")) data["parent"] = parents[index];
+      parents[index] = int(content.items.size());
+      data["element_id"] = parents[index];
+      bytes += data.dump(-1, ' ', false, json::error_handler_t::replace).size() + 1;
+      if (bytes > 48000 || parents[index] >= limit) { content.truncated = true; break; }
+      elements.push_back(data);
+      content.items.push_back(std::move(entry));
     }
+    // Intermediate inspections must not evict unrelated live snapshots.
+    if (request.value("_waiting", false) && (elements.empty() || request.value("_absent", false)))
+      return {{"elements", elements}, {"truncated", content.truncated}};
     const auto id = "ui_" + std::to_string(++sequence_);
     if (snapshots_.size() >= 8) snapshots_.pop_front();
     const bool truncated = content.truncated;

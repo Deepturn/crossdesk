@@ -3,9 +3,34 @@
 #ifdef CROSSDESK_AGENT_RUNTIME
 #include <agent_runtime.h>
 #endif
+#include <algorithm>
+#include <thread>
 #include "screen_lock.h"
 
 namespace crossdesk {
+namespace {
+using Clock = std::chrono::steady_clock;
+
+// The worker owns only a weak wake flag. GUI shutdown clears the queue and
+// destroys all references to the runtime on its owner thread.
+struct UiWait {
+  std::shared_ptr<std::atomic<bool>> ready;
+  std::function<bool()> inspect;
+  void operator()() const { inspect(); }
+};
+
+void StartTimer(std::weak_ptr<std::atomic<bool>> wake, Clock::time_point deadline) {
+  std::thread([wake, deadline] {
+    while (!wake.expired()) {
+      const auto next = std::min(deadline, Clock::now() + std::chrono::milliseconds(150));
+      std::this_thread::sleep_until(next);
+      if (auto flag = wake.lock()) flag->store(true);
+      if (next == deadline) return;
+    }
+  }).detach();
+}
+} // namespace
+
 void GuiRuntime::HandleAutomation(const std::string& remote_id,
                                   const nlohmann::json& request) {
   using nlohmann::json;
@@ -33,6 +58,8 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
       capabilities["system"] = true;
       capabilities["desktop"] = true;
+      capabilities["remote_wait_ui"] = true;
+      capabilities["desktop_filters"] = true;
 #endif
       reply(true, std::move(capabilities));
     } else if (method == "input") {
@@ -56,6 +83,48 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
       if (!arguments.is_object()) { reply(false, "INVALID_ARGUMENT"); return; }
       std::lock_guard lock(automation_mutex_);
       if (automation_closing_ || automation_tasks_.size() >= 32) { reply(false, "BUSY"); return; }
+      if (arguments.value("operation", "") == "wait_ui") {
+        const auto scope = arguments.value("scope", "tree");
+        const auto condition = arguments.value("condition", "present");
+        const auto timeout = arguments.value("timeout_ms", 5000);
+        const auto text = arguments.value("text", "");
+        const auto role = arguments.value("role", "");
+        if ((scope != "windows" && scope != "tree") ||
+            (condition != "present" && condition != "absent") ||
+            (text.empty() && role.empty()) || timeout < 0 || timeout > 15000) {
+          reply(false, "INVALID_ARGUMENT");
+          return;
+        }
+        const auto deadline = Clock::now() + std::chrono::milliseconds(timeout);
+        json query{{"operation", scope}, {"pid", arguments.value("pid", 0)}, {"max_depth", 16},
+                   {"text_contains", text}, {"role_filter", role}, {"_waiting", true}, {"_absent", condition == "absent"},
+                   {"case_sensitive", arguments.value("case_sensitive", false)}};
+        auto ready = std::make_shared<std::atomic<bool>>(true);
+        StartTimer(ready, deadline);
+        automation_tasks_.push_back(UiWait{ready,
+            [this, source, remote_id, query, reply, deadline, condition]() -> bool {
+          if (ControllerEvents(remote_id) != source || !source->DataAllowed() ||
+              !IsAuthorizedController(remote_id)) return true;
+          json result;
+          try {
+            result = desktop_automation_.Execute(remote_id, query);
+          } catch (const std::exception&) {
+            reply(false, "UI_AUTOMATION_FAILED");
+            return true;
+          }
+          const bool present = !result.at("elements").empty();
+          const bool incomplete = result.value("truncated", false);
+          if (condition == "present" ? present : !present && !incomplete) {
+            result["matched"] = true;
+            reply(true, std::move(result));
+            return true;
+          }
+          if (Clock::now() < deadline) return false;
+          reply(true, {{"matched", false}, {"wait_timed_out", true}, {"search_incomplete", incomplete}});
+          return true;
+        }});
+        return;
+      }
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
       automation_tasks_.push_back([this, source, remote_id, arguments, reply, deadline] {
         if (std::chrono::steady_clock::now() > deadline) { reply(false, "REQUEST_EXPIRED"); return; }
@@ -121,9 +190,21 @@ void GuiRuntime::ProcessAutomationRequests() {
   {
     std::lock_guard lock(automation_mutex_);
     if (automation_tasks_.empty() || automation_closing_) return;
-    task = std::move(automation_tasks_.front());
-    automation_tasks_.pop_front();
+    auto it = std::find_if(automation_tasks_.begin(), automation_tasks_.end(), [](auto& pending) {
+      auto* wait = pending.template target<UiWait>();
+      return !wait || wait->ready->exchange(false);
+    });
+    if (it == automation_tasks_.end()) return;
+    task = std::move(*it);
+    automation_tasks_.erase(it);
   }
-  try { task(); } catch (...) {}
+  try {
+    if (auto* wait = task.target<UiWait>()) {
+      if (!wait->inspect()) {
+        std::lock_guard lock(automation_mutex_);
+        if (!automation_closing_) automation_tasks_.push_back(std::move(task));
+      }
+    } else task();
+  } catch (...) {}
 }
 } // namespace crossdesk
