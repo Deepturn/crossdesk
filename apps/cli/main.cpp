@@ -1030,7 +1030,7 @@ int Bridge(int fd, SessionOptions options, int password_fd) {
 }
 const char *help = R"(crossdesk-cli <9-digit-device-id> [--renderer auto|ansi|kitty|sixel] [--fps 1..30]
                [--display 0..63] [--control] [--server host] [--port 9099]
-               [--turn-mode auto|udp|tcp]
+               [--turn-mode auto|udp|tcp] [--route-policy auto|lan-first|turn-tcp] [--lan-hint HOST[:PORT]]
                [--quality low|balanced|high|ultra] [--ansi-detail quadrant|half] [--zoom 1..32|native]
                [--cell-aspect auto|0.2..2]
 crossdesk-cli view <9-digit-device-id> [options] (compatibility alias)
@@ -1057,8 +1057,10 @@ Auto rendering prefers Kitty, then Sixel, then ANSI. Explicit pixel renderers re
 Explicit --fps keeps a fixed preview request. Kitty transport fallback keeps the local target unchanged.
 Preview requests above 15 use the negotiated interactive 30 FPS stream; lower requests use 1/8/15 FPS.
 bridge: private NDJSON v1, default 8 FPS, credentials on a separate inherited descriptor.
+agent and view: --route-policy auto|lan-first|turn-tcp, --lan-hint HOST[:PORT] (default port 52888).
+Use only a trusted LAN endpoint. LAN-first falls back to TURN/TCP after 1500 ms.
 agent: crossdesk-automation/1, structured actions and PNG screenshots; no terminal required.
-No IP direct connection, audio playback, clipboard or file transfer support.
+Agent video_mode supports live (default), paused and ai_throttle. A screenshot can wake paused video.
 )";
 } // namespace
 int main(int argc, char **argv) {
@@ -1143,14 +1145,22 @@ int main(int argc, char **argv) {
       else if (a == "--video-ws" && command == "agent")
         video_websocket = true;
       else {
-        if (i + 1 >= argc)
+        const auto equal = a.find('=');
+        if (equal == std::string::npos && i + 1 >= argc)
           throw std::invalid_argument("option value missing");
-        std::string value = argv[++i];
+        std::string value = equal == std::string::npos ? argv[++i] : a.substr(equal + 1);
+        a = a.substr(0, equal);
         if (a == "--server")
           options.host = value;
         else if (a == "--port")
           options.port = number(value, 1, 65535);
-        else if (a == "--turn-mode") {
+        else if (a == "--route-policy")
+          options.route_policy = ParseRoutePolicy(value);
+        else if (a == "--lan-hint") {
+          if (value.empty() || value.size() > 260)
+            throw std::invalid_argument("invalid LAN hint");
+          options.lan_hint = value;
+        } else if (a == "--turn-mode") {
           if (value == "auto")
             options.turn_mode = MiniRtcTurnAutoUdpTcp;
           else if (value == "udp")

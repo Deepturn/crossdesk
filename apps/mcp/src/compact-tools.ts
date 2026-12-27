@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { CallToolResult, ServerContext, Tool } from "@modelcontextprotocol/server";
-import { action, actionWait, alias, Failure, failure, id, mode, parse, screenshot, videoMode, type Data } from "./common.js";
-import type { Sessions, View } from "./sessions.js";
+import { action, actionWait, alias, connectionOptions, Failure, failure, id, mode, parse, screenshot, type Data } from "./common.js";
+import type { Sessions } from "./sessions.js";
 
 const path = z.string().min(1).max(4096).refine((s) => !s.includes("\0"));
 const port = z.int().min(1).max(65535);
@@ -66,18 +66,25 @@ export type Definition = {
 };
 
 // Discovery summarizes nested unions once. Calls always parse the original strict schema.
-export function inputSchema(schema: z.ZodType): Tool["inputSchema"] {
+export function inputSchema(schema: z.ZodType, slim = false): Tool["inputSchema"] {
   const result = z.toJSONSchema(schema, {
     io: "input",
     override({ zodSchema, jsonSchema }) {
-      // Keep useful bounds, omit repetitive identifier patterns and implicit limits.
-      if (jsonSchema.minimum === 0) delete jsonSchema.minimum;
-      if (jsonSchema.maximum === Number.MAX_SAFE_INTEGER || jsonSchema.maximum === 2147483647) delete jsonSchema.maximum;
-      if (jsonSchema.minLength === 1) delete jsonSchema.minLength;
-      if (zodSchema === id || zodSchema === alias) {
-        delete jsonSchema.pattern;
-        delete jsonSchema.maxLength;
+      // The full catalog repeats these constraints across 37 tools.
+      // Only trim discovery metadata. Every call still parses the original schema.
+      if (slim) {
+        if (typeof jsonSchema.default === "number" || jsonSchema.default === "") delete jsonSchema.default;
+        delete jsonSchema.additionalProperties;
+        delete jsonSchema.exclusiveMinimum;
+        delete jsonSchema.minItems;
+        delete jsonSchema.maxItems;
       }
+      if (slim || jsonSchema.minimum === 0) delete jsonSchema.minimum;
+      if (slim || jsonSchema.maximum === Number.MAX_SAFE_INTEGER || jsonSchema.maximum === 2147483647)
+        delete jsonSchema.maximum;
+      if (jsonSchema.minLength === 1) delete jsonSchema.minLength;
+      delete jsonSchema.pattern;
+      delete jsonSchema.maxLength;
       if (zodSchema === screenshot.shape.region.unwrap()) {
         delete jsonSchema.properties;
         delete jsonSchema.required;
@@ -128,7 +135,6 @@ export function compactTools(
         if (previous?.description && next.description)
           next.description = previous.description + " OR " + next.description;
         delete next.default;
-        delete next.maxLength;
         listing.properties![key] = next;
       }
     }
@@ -145,16 +151,15 @@ export function compactTools(
     };
   }
 
-  // Apply the preview preference once a saved or panel connection is ready.
-  // Never pass a video mode as part of a user's authorization decision.
-  const pendingVideo = new WeakMap<View, z.infer<typeof videoMode>>();
+  // Only fall back to a settings request for an existing session or a
+  // peer that did not report the requested mode during the handshake.
   async function setVideo(result: CallToolResult, ctx: ServerContext) {
     const data = result.structuredContent as Data;
     const view = sessions.views.get(data.view_id);
-    const video_mode = view && pendingVideo.get(view);
+    const video_mode = view?.pendingVideo;
     if (!view || !video_mode || !data.session_id ||
         !["ready", "session_available"].includes(data.state)) return result;
-    pendingVideo.delete(view);
+    delete view.pendingVideo;
     if (video_mode === data.video_mode || (video_mode === "live" && data.state === "ready" && !data.video_mode)) return result;
     try {
       data.video_settings = await sessions.videoSettings({ session_id: data.session_id, video_mode }, ctx.mcpReq.signal);
@@ -166,23 +171,26 @@ export function compactTools(
   }
   const connect: Definition = {
     name: "remote_connect", ui: true,
-    description: "Open the authorization panel, or connect a saved device_alias. Open browser_launch_url immediately. Never ask for passwords in chat.",
+    description: "Open panel or connect saved device_alias with route options. Open browser_launch_url now. Never ask for passwords.",
     schema: z.strictObject({
       operation: z.enum(["open", "connect"]).optional(), device_alias: alias.optional(),
-      mode: mode.optional(), display_index: z.int().min(0).max(63).optional(), video_mode: videoMode.optional(),
+      mode: mode.optional(), display_index: z.int().min(0).max(63).optional(),
+      ...connectionOptions.shape,
     }),
     async run({ operation, video_mode, ...args }, ctx) {
-      const target = get(operation ?? (args.device_alias ? "connect" : "open"));
+      const selected = operation ?? (args.device_alias ? "connect" : "open");
+      const target = get(selected);
+      if (selected === "connect" && video_mode) args.video_mode = video_mode;
       const result = await target.run(parse(target.schema, args) as Data, ctx);
       if (video_mode) {
         const view = sessions.view((result.structuredContent as Data).view_id);
-        pendingVideo.set(view, video_mode);
+        view.pendingVideo = video_mode;
         return setVideo(result, ctx);
       }
       return result;
     },
   };
-  const status = group("remote_status", "Filter devices by all tags/permissions. get_session takes session_id or view_id, optionally wait_ms (0–25000).", {
+  const status = group("remote_status", "Filter tags/permissions. get_session(session_id or view_id) reports control_ready, video_ready, video_mode, route_policy, lan_hint and active_route.", {
     list_devices: "list_devices", list_sessions: "list_sessions",
     get_session: {
       ...get("get_session"), readOnly: false,
@@ -208,7 +216,7 @@ export function compactTools(
     connect,
     { ...get("disconnect"), name: "remote_disconnect" },
     status,
-    group("remote_observe", "Screenshot, desktop windows/tree (pid or snapshot_id + element_id), clipboard or WAV.", {
+    group("remote_capture", "Screenshot wakes paused/ai_throttle video on demand. after_frame_id needs generation. Tree by pid or snapshot_id + element_id.", {
       screenshot: "screenshot", windows: ["desktop", { operation: "windows" }], tree: ["desktop", { operation: "tree" }],
       clipboard_get: "clipboard_get", audio_capture: "audio_capture",
     }),

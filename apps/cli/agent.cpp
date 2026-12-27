@@ -22,6 +22,13 @@ constexpr size_t kMaxResponse = 4 * 1024 * 1024;
 int64_t Age(Clock::time_point queued) {
   return std::chrono::duration_cast<Ms>(Clock::now() - queued).count();
 }
+std::string VideoMode(const json &j, const std::string &fallback) {
+  if (!j.contains("video_mode")) return fallback;
+  const auto mode = String(j, "video_mode", 16);
+  if (mode != "live" && mode != "paused" && mode != "ai_throttle")
+    throw std::invalid_argument("INVALID_VIDEO_MODE");
+  return mode;
+}
 class Responses {
 public:
   explicit Responses(int fd) : fd_(fd), mode_(fd, true) {}
@@ -196,6 +203,40 @@ public:
 
 private:
   int output_fd() const { return output_fd_; }
+  bool FreshFrame() const {
+    return frame_ && frame_->generation == session_.Generation() && Age(frame_->queued) <= 2000;
+  }
+  bool Available(const json &request) const {
+    return FreshFrame() && (!request.contains("after_frame_id") ||
+                            frame_->frame_id > Sequence(request, "after_frame_id"));
+  }
+  // All outstanding screenshots share one wake. Preview polling never wakes
+  // the host. Resuming a paused subscription requests a keyframe on the host.
+  int TargetFps(const std::string &mode, int live_fps) const {
+    if (mode == "live") return live_fps;
+    if (mode == "ai_throttle" && (human_control_ || Clock::now() < idle_deadline_))
+      return 30;
+    for (const auto &capture : captures_)
+      if (!capture.preview && !Available(capture.request)) return 1;
+    return 0;
+  }
+  void ApplyPreview(const std::string &mode, int fps, int width, int height,
+                    int quality = -1, int bitrate = -1) {
+    session_.SetPreview(fps, width, height, quality, bitrate);
+    options_.fps = fps;
+    options_.preview_width = width;
+    options_.preview_height = height;
+    if (video_mode_ != mode) idle_deadline_ = {};
+    video_mode_ = mode;
+    paused_video_ = fps == 0;
+    on_demand_restore_pause_ = mode != "live" && fps == 1;
+  }
+  void UpdateVideo() {
+    if (!session_.Connected() || video_mode_ == "live") return;
+    const int fps = TargetFps(video_mode_, live_fps_);
+    if (options_.fps != fps)
+      ApplyPreview(video_mode_, fps, options_.preview_width, options_.preview_height);
+  }
   json Status() const {
     auto result = session_.Status();
     result["video"] = {{"decode_path", decode_path_}, {"decoder", decoder_}};
@@ -224,10 +265,18 @@ private:
     result["source_size"] =
         frame_ ? json{{"width", frame_->width}, {"height", frame_->height}}
                : json(nullptr);
+    const bool control_ready = session_.Connected() && session_.CapabilitiesReceived();
+    const bool video_ready = FreshFrame();
+    const auto &caps = result["capabilities"];
+    const bool headless = caps.value("video", json{}) == false ||
+                          caps.value("headless", json{}) == true;
+    result["control_ready"] = control_ready;
+    result["video_ready"] = video_ready;
+    result["video_paused"] = paused_video_;
+    result["video_mode"] = video_mode_;
     if (session_.Connected())
-      result["state"] = frame_ && frame_->generation == session_.Generation()
-                            ? "ready"
-                            : "waiting_frame";
+      result["state"] = video_ready || (control_ready && (video_mode_ != "live" || headless))
+                            ? "ready" : "waiting_frame";
     return result;
   }
   json Cursor() const {
@@ -392,6 +441,7 @@ private:
     for (const auto &capture : captures_)
       Error(capture.id, code);
     captures_.clear();
+    UpdateVideo();
     if (encoding_ && !encoding_->cancelled) {
       Error(encoding_->capture.id, code);
       encoding_->cancelled = true;
@@ -587,8 +637,8 @@ private:
       } else
         ++it;
     }
-    if (!encoding_ && !captures_.empty() && frame_ && session_.Connected() &&
-        Age(frame_->queued) <= 2000) {
+    UpdateVideo();
+    if (!encoding_ && !captures_.empty() && FreshFrame() && session_.Connected()) {
       auto it = std::find_if(
           captures_.begin(), captures_.end(), [&](const Capture &c) {
             return !c.request.contains("after_frame_id") ||
@@ -669,13 +719,14 @@ private:
     }
     if (captures_.size() >= 16)
       throw std::invalid_argument("BUSY");
-    const int timeout = Number(j, "timeout_ms", 0, 5000, 2000);
+    const bool available = Available(j);
+    const bool wake = !preview && !available && (paused_video_ || on_demand_restore_pause_);
+    const int timeout = Number(j, "timeout_ms", 0, 5000, wake ? 3500 : 2000);
+    if (!preview && video_mode_ == "ai_throttle" && Clock::now() < idle_deadline_)
+      idle_deadline_ = Clock::now() + Ms(5000);
     Capture c{id, j, preview, Clock::now() + Ms(timeout)};
     // timeout_ms bounds waiting for a suitable frame, not PNG encoding.
     // A zero timeout can capture an already available frame immediately.
-    const bool available = frame_ && frame_->generation == session_.Generation() &&
-        Age(frame_->queued) <= 2000 &&
-        (!j.contains("after_frame_id") || frame_->frame_id > Sequence(j, "after_frame_id"));
     if (!encoding_ && captures_.empty() && available) {
       Encode(std::move(c));
       return;
@@ -687,6 +738,7 @@ private:
     else
       captures_.insert(std::find_if(captures_.begin(), captures_.end(),
           [](const Capture &queued) { return queued.preview; }), c);
+    UpdateVideo();
   }
   const Observation &Observe(const json &j) {
     auto name = String(j, "observation_id");
@@ -882,7 +934,7 @@ private:
         throw std::invalid_argument("HELLO_REQUIRED");
       if (method == "connect") {
         Fields(j, {"id", "method", "device", "display", "mode",
-                    "decode_path", "decoder"});
+                    "decode_path", "decoder", "video_mode", "route_policy", "lan_hint"});
         if (connected_once_)
           throw std::invalid_argument("NEW_PROCESS_REQUIRED");
         const auto device = String(j, "device", 9);
@@ -900,6 +952,14 @@ private:
         if ((path != "browser" && path != "minirtc") ||
             (decoder != "auto" && decoder != "software"))
           throw std::invalid_argument("INVALID_VIDEO_CONFIG");
+        if (j.contains("route_policy"))
+          options_.route_policy = ParseRoutePolicy(String(j, "route_policy", 16));
+        if (j.contains("lan_hint")) options_.lan_hint = String(j, "lan_hint", 260);
+        video_mode_ = VideoMode(j, "live");
+        paused_video_ = video_mode_ != "live";
+        live_fps_ = options_.fps;
+        // Subscribe at zero on the very first host information message.
+        if (paused_video_) options_.fps = 0;
         decode_path_ = path;
         decoder_ = decoder;
         options_.hardware_acceleration = decoder != "software";
@@ -1072,6 +1132,8 @@ private:
           session_.ReleaseInput();
           human_control_ = operation == "take_over";
           human_owner_ = owner;
+          idle_deadline_ = {};
+          UpdateVideo();
           ++human_epoch_;
           session_.BeginInput(false);
           session_.SetControl(human_control_);
@@ -1079,6 +1141,8 @@ private:
           if (!allowed_)
             throw std::invalid_argument("CONTROL_DENIED");
           paused_ = false;
+          if (human_control_ && video_mode_ == "ai_throttle")
+            idle_deadline_ = Clock::now() + Ms(5000);
           human_control_ = false;
           human_owner_.clear();
           ++human_epoch_;
@@ -1132,7 +1196,7 @@ private:
         Reply(id, {{"submitted", true}});
         return false;
       } else if (method == "video_settings") {
-        Fields(j, {"id", "method", "fps", "width", "height", "quality", "max_bitrate_bps"});
+        Fields(j, {"id", "method", "fps", "video_mode", "width", "height", "quality", "max_bitrate_bps"});
         if (action_) throw std::invalid_argument("BUSY");
         if (human_control_) throw std::invalid_argument("HUMAN_CONTROL_ACTIVE");
         if (session_.HasPressedInput()) throw std::invalid_argument("INPUT_HELD");
@@ -1143,11 +1207,15 @@ private:
             (j.contains("max_bitrate_bps") && !status.value("preview_bitrate_supported", false)) ||
             (j.value("fps", json{}) == 15 && !status.value("preview_fps15_supported", false)))
           throw std::invalid_argument("VIDEO_SETTINGS_UNSUPPORTED");
-        session_.SetPreview(Number(j, "fps", 1, kVideoFrameRates.back(), status.value("preview_fps", 30)),
-            Number(j, "width", 2, 3840, status.value("preview_width", 1920)),
-            Number(j, "height", 2, 2160, status.value("preview_height", 1080)),
+        const int fps = Number(j, "fps", 0, kVideoFrameRates.back(), live_fps_);
+        const auto mode = VideoMode(j, j.contains("fps") ? (fps ? "live" : "paused") : video_mode_);
+        if (mode == "live" && !fps) throw std::invalid_argument("INVALID_VIDEO_CONFIG");
+        const auto width = Number(j, "width", 2, 3840, options_.preview_width);
+        const auto height = Number(j, "height", 2, 2160, options_.preview_height);
+        ApplyPreview(mode, TargetFps(mode, fps), width, height,
             Number(j, "quality", 0, 2, status.value("preview_quality", 2)),
             Number(j, "max_bitrate_bps", 128000, 100000000, status.value("preview_bitrate_bps", 6000000)));
+        if (fps) live_fps_ = fps;
       } else if (method == "display") {
         Fields(j, {"id", "method", "index", "preserve_input"});
         if (human_control_) throw std::invalid_argument("HUMAN_CONTROL_ACTIVE");
@@ -1197,6 +1265,7 @@ private:
           } else
             ++it;
         }
+        UpdateVideo();
       } else if (method == "disconnect" || method == "exit") {
         Fields(j, {"id", "method"});
         Stop("CANCELLED");
@@ -1241,6 +1310,10 @@ private:
   int password_fd_, output_fd_ = -1;
   bool hello_ = false, connected_once_ = false, allowed_ = false,
        paused_ = false;
+  std::string video_mode_ = "live";
+  int live_fps_ = 30;
+  bool paused_video_ = false, on_demand_restore_pause_ = false;
+  Clock::time_point idle_deadline_{};
   bool human_control_ = false;
   std::string human_owner_;
   uint64_t human_epoch_ = 0;

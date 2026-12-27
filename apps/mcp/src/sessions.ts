@@ -10,6 +10,8 @@ import {
   resolveSemanticHotkey,
   type singleAction,
   uiConnect,
+  connectionOptions,
+  type ConnectionOptions,
   unlockPassword,
   type Data,
   type Panel,
@@ -54,6 +56,7 @@ export interface View {
   session?: string;
   disconnected?: boolean;
   connectionError?: Data;
+  pendingVideo?: ConnectionOptions["video_mode"];
   previewPending?: boolean;
   previewAt?: number;
 }
@@ -85,8 +88,18 @@ interface Session {
 export function requirePermission(session: Pick<Session, "permissions">, scope: PermissionScope) {
   if (!session.permissions[scope]) throw new Failure("PERMISSION_DENIED", false, false, scope);
 }
+function connectionInfo(s: Session) {
+  return {
+    video_mode: s.status.video_mode ?? s.native.connection.video_mode ?? "live",
+    route_policy: s.native.connection.route_policy ?? "auto",
+    active_route: s.status.active_route ?? "unknown",
+  };
+}
 function profile(s: Session) {
-  return { tags: s.device.tags ?? [], permissions: s.permissions };
+  return {
+    ...connectionInfo(s), lan_hint: s.native.connection.lan_hint,
+    tags: s.device.tags ?? [], permissions: s.permissions,
+  };
 }
 function nativeAction(item: z.infer<typeof singleAction>, platform: string) {
   return item.type === "semantic_hotkey"
@@ -126,6 +139,7 @@ export class Sessions {
     private nativePath?: string,
     private videoOptions?: VideoOptions,
     private turnMode: TurnMode = "auto",
+    private defaults: ConnectionOptions = {},
   ) {}
   choose(apps: boolean, preferHostBrowser = false): View["panel"] {
     if (this.policy === "apps" && !apps) throw new Failure("PANEL_UNSUPPORTED");
@@ -218,7 +232,7 @@ export class Sessions {
     if (s.recovering) return {
       ...s.status, ...profile(s), error: "", frame_age_ms: null,
       ...(view ? this.describe(view) : {}), session_id: s.id, device_alias: s.device.alias,
-      state: "reconnecting", control: false, reconnect_enabled: s.recoveryEnabled,
+      state: "reconnecting", control: false, control_ready: false, video_ready: false, active_route: "unknown", reconnect_enabled: s.recoveryEnabled,
       recovery_attempt: s.recoveryAttempt,
       next_step: "Authorized connection recovery is running. Wait with crossdesk_get_session. Use the returned session_id and a fresh screenshot after recovery. Query uncertain task outcomes without replaying input.",
     };
@@ -240,7 +254,8 @@ export class Sessions {
         .then((status) => (s.status = status))
         .catch((error) => {
           if (!(error instanceof Failure) || error.code !== "SESSION_CLOSED") throw error;
-          return (s.status = { ...s.status, state: "closed", control: false, error: "native_process_closed" });
+          return (s.status = { ...s.status, state: "closed", control: false, control_ready: false,
+            video_ready: false, active_route: "unknown", error: "native_process_closed" });
         })
         .finally(() => { s.statusRequest = undefined; });
       await this.waitStatus(s.statusRequest, signal);
@@ -338,7 +353,7 @@ export class Sessions {
           throw new Failure("DEVICE_ALIAS_CONFLICT");
         const timeout = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
         const result = await this.connectSaved(s.device.alias, s.mode, display,
-          AbortSignal.any([signal, timeout]), s.desiredControl);
+          AbortSignal.any([signal, timeout]), s.desiredControl, s.native.connection);
         const next = this.session(result.session_id);
         if (signal.aborted || this.closing || !s.recoveryEnabled) {
           await this.disconnect(next.id);
@@ -347,7 +362,9 @@ export class Sessions {
         if (!s.desiredControl) await next.native.request("control", { enabled: false });
         next.desiredControl = s.desiredControl;
         if (next.status.preview_supported && s.status.preview_supported) {
-          const settings: Data = { fps: s.status.preview_fps, quality: s.status.preview_quality };
+          // Never persist the temporary screenshot or human takeover cadence.
+          const settings: Data = { quality: s.status.preview_quality };
+          if ((s.native.connection.video_mode ?? "live") === "live") settings.fps = s.status.preview_fps;
           if (next.status.preview_resolution_supported) Object.assign(settings, {
             width: s.status.preview_width, height: s.status.preview_height });
           if (next.status.preview_bitrate_supported) settings.max_bitrate_bps = s.status.preview_bitrate_bps;
@@ -447,8 +464,10 @@ export class Sessions {
     display: number,
     signal?: AbortSignal,
     initialControl = mode === "control",
+    options: ConnectionOptions = {},
   ): Promise<Data> {
     const d = await this.store.device(name);
+    this.checkSavedRoute(options, d);
     if (
       !d.authorization ||
       (mode === "control" && d.authorization !== "control")
@@ -462,7 +481,15 @@ export class Sessions {
       undefined,
       signal,
       initialControl,
+      options,
     );
+  }
+  private checkSavedRoute(options: ConnectionOptions, device: Device) {
+    // LAN auth sends the password to the named peer. A model-supplied hint
+    // must never redirect a saved secret to an arbitrary server.
+    if ((options.route_policy ?? this.defaults.route_policy ?? device.route_policy) === "lan-first" &&
+        options.lan_hint && options.lan_hint !== this.defaults.lan_hint)
+      throw new Failure("LAN_HINT_NOT_AUTHORIZED");
   }
   async connectUI(v: View, args: unknown, signal?: AbortSignal): Promise<Data> {
     const p = parse(uiConnect, args);
@@ -485,6 +512,7 @@ export class Sessions {
       throw new Failure("UNLOCK_CREDENTIAL_REQUIRED");
     if (p.unlock_password && !p.remember_unlock_password)
       throw new Failure("SAVE_UNLOCK_REQUIRED");
+    if (p.password === undefined) this.checkSavedRoute(p, d);
     let password = p.password ?? (await this.store.password(d));
     p.password = undefined;
     // Persist only after successful authentication, avoiding poisoned saved passwords.
@@ -495,7 +523,10 @@ export class Sessions {
       p.display_index,
       v,
       signal,
+      p.mode === "control",
+      { video_mode: v.pendingVideo, ...parse(connectionOptions, p) },
     );
+    delete v.pendingVideo;
     if (p.save_device) {
       d.authorization = p.persistent_authorization ? p.mode : undefined;
       delete d.unlock_credential;
@@ -519,6 +550,7 @@ export class Sessions {
     view?: View,
     signal?: AbortSignal,
     initialControl = mode === "control",
+    options: ConnectionOptions = {},
   ): Promise<Data> {
     if (this.closing) throw new Failure("SESSION_CLOSED");
     // A panel grant is session-local. An explicit profile can restrict it, and
@@ -570,6 +602,11 @@ export class Sessions {
         logs,
         this.videoOptions ?? (await this.store.config()).video,
         this.turnMode,
+        {
+          video_mode: options.video_mode,
+          route_policy: options.route_policy ?? this.defaults.route_policy ?? d.route_policy,
+          lan_hint: options.lan_hint ?? this.defaults.lan_hint,
+        },
       );
       const s: Session = session = {
         id: sessionId,
@@ -609,7 +646,13 @@ export class Sessions {
         if (this.closing || signal?.aborted) throw new Failure("CANCELLED");
         s.status = await native.request("status", {}, 5000, signal);
         if (this.active.get(s.id) !== s || signal.aborted) throw new Failure("CANCELLED");
-        if (s.status.state === "ready" && typeof s.status.frame_age_ms === "number" && s.status.frame_age_ms <= 2000) {
+        const controlReady = s.status.control_ready === true;
+        const headless = s.status.capabilities?.headless === true || s.status.capabilities?.video === false;
+        const ready = (options.video_mode ?? "live") === "live"
+          ? s.status.video_ready === true || (controlReady && headless) ||
+            (typeof s.status.frame_age_ms === "number" && s.status.frame_age_ms <= 2000)
+          : controlReady;
+        if (s.status.state === "ready" && ready) {
           s.connecting = false;
           return { ...s.status, ...profile(s), automation: this.automation(s), session_id: s.id, device_alias: s.device.alias };
         }
@@ -651,13 +694,14 @@ export class Sessions {
     const result = await s.native.request(
       "screenshot",
       args,
-      (args.timeout_ms ?? 2000) + 3000,
+      (args.timeout_ms ?? 3500) + 3000,
       signal,
     );
     return this.publicObservation(s, result);
   }
   private publicObservation(s: Session, observation: Data): Data {
     return { ...observation, metadata: { ...observation.metadata,
+      ...connectionInfo(s),
       observation_id: `${s.id}_${observation.metadata.observation_id}` } };
   }
   private nativeObservation(s: Session, observation: string): string {
@@ -860,6 +904,7 @@ export class Sessions {
     if (s.displayBatch) throw new Failure("BUSY");
     if (s.unlock && this.unlockPending(s.unlock)) throw new Failure("UNLOCK_PENDING");
     const requested = await s.native.request("video_settings", args, 5000, signal);
+    if (requested.video_mode) s.native.connection.video_mode = requested.video_mode;
     const deadline = Date.now() + 2500;
     do {
       const status = await this.status(s.id, undefined, signal);

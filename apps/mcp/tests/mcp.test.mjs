@@ -18,7 +18,7 @@ const original = names("crossdesk_", `
   set_control clipboard_get files_list files_transfer files_status files_cancel system_status release_inputs
   system_command clipboard_set select_display disconnect`);
 const domains = names("crossdesk_", "exec exec_status fs tunnel vpn_health browser");
-const compact = names("remote_", "connect disconnect status observe act exec fs tunnel browser handoff");
+const compact = names("remote_", "connect disconnect status capture act exec fs tunnel browser handoff");
 const identity = { name: "test", version: "1" };
 const legacy = { alias: "old", server: "example.test", port: 9099, device_id: "123456789", authorization: "control" };
 
@@ -57,7 +57,7 @@ test("default full retains every original tool and adds six domains", async (t) 
   const { list, call } = await setup(t);
   const tools = await list();
   budget(t, "original", tools.filter((d) => original.includes(d.name)), original, 25000);
-  budget(t, "full", tools, [...original, ...domains], 32000);
+  budget(t, "full", tools, [...original, ...domains], 25000);
   assert.equal((await call("remote_connect")).structuredContent.error.code, "UNKNOWN_TOOL");
 });
 
@@ -88,7 +88,8 @@ test("app-only tools require UI capability, policy and view authentication in bo
     assert.equal(ui.length, 11);
     assert.equal(tools.length, (mode === "full" ? 37 : 10) + 11);
     const model = tools.filter((d) => !ui.includes(d));
-    assert.ok(JSON.stringify(model, null, 2).length < (mode === "full" ? 32000 : 15000));
+    budget(t, mode + " with UI metadata", model, mode === "full" ? [...original, ...domains] : compact,
+      mode === "full" ? 25000 : 15000);
     const opened = await call(mode === "full" ? "crossdesk_open" : "remote_connect");
     const auth = opened._meta["crossdesk/ui"];
     assert.ok(!JSON.stringify(opened.content).includes(auth.ui_token));
@@ -102,7 +103,7 @@ test("stdio CLI uses full by default, env fallback, then explicit flag", async (
   const store = await storeFor(t);
   for (const [env, flags, count] of [
     [{}, [], 37], [{ CROSSDESK_MCP_TOOLSET: "compact" }, [], 10],
-    [{ CROSSDESK_MCP_TOOLSET: "compact" }, ["--toolset=full"], 37], [{}, ["--toolset=compact"], 10],
+    [{ CROSSDESK_MCP_TOOLSET: "compact" }, ["--toolset=full"], 37], [{}, ["--toolset=compact", "--route-policy=lan-first", "--lan-hint=host.test:52888"], 10],
   ]) {
     const client = new Client(identity);
     const cli = new StdioClientTransport({
@@ -113,7 +114,9 @@ test("stdio CLI uses full by default, env fallback, then explicit flag", async (
     });
     try {
       await client.connect(cli);
-      assert.equal((await client.listTools()).tools.length, count);
+      const tools = (await client.listTools()).tools;
+      assert.equal(tools.length, count);
+      assert.ok(JSON.stringify(tools, null, 2).length < (count === 10 ? 15000 : 25000));
     } finally { await client.close(); }
   }
 });
@@ -197,6 +200,7 @@ async function fakeSession(t, grants) {
   const s = {
     id: "s", device, permissions: devicePermissions(device), status: { state: "ready", platform: "macos" },
     native: {
+      connection: {},
       sequenceSupported: true,
       async request(method, args) { calls.push({ method, args }); return { status: "submitted" }; },
     },
@@ -325,3 +329,126 @@ test("legacy transfers keep their native interface but cannot bypass explicit wo
   assert.equal((await status()).structuredContent.error.code, "PERMISSION_DENIED");
   assert.equal(calls.length, 1);
 });
+
+test("both catalogs validate route choices and reject untrusted LAN hints before credential access", async (t) => {
+  const store = await storeFor(t, [{ ...legacy, route_policy: "lan-first" }]);
+  let reads = 0;
+  store.password = async () => { reads++; throw new Failure("AUTH_REQUIRED"); };
+  for (const mode of ["full", "compact"]) {
+    const sessions = new Sessions(store, "off", undefined, undefined, "auto", { lan_hint: "trusted.test" });
+    const { list, call } = await setup(t, mode, { sessions });
+    const tool = mode === "full" ? "crossdesk_connect" : "remote_connect";
+    const fields = (await list()).find((d) => d.name === tool).inputSchema.properties;
+    assert.deepEqual(fields.video_mode.enum, ["live", "paused", "ai_throttle"]);
+    assert.deepEqual(fields.route_policy.enum, ["auto", "lan-first", "turn-tcp"]);
+    assert.equal(fields.lan_hint.type, "string");
+    const connect = async (args) => (await call(tool, { device_alias: legacy.alias, ...args })).structuredContent.error.code;
+    for (const args of [{ route_policy: "invalid" }, { lan_hint: "bad host" }, { video_mode: "idle" }])
+      assert.equal(await connect(args), "INVALID_ARGUMENT");
+    assert.equal(await connect({ lan_hint: "other.test" }), "LAN_HINT_NOT_AUTHORIZED");
+    assert.equal(await connect({ route_policy: "lan-first", lan_hint: "other.test" }), "LAN_HINT_NOT_AUTHORIZED");
+    assert.equal(sessions.views.size, 0);
+  }
+  assert.equal(reads, 0);
+});
+
+test("compact capture wakes video via screenshot only and keeps the original observe alias", async (t) => {
+  const { sessions, s, calls } = await fakeSession(t, { observe: true });
+  Object.assign(s.status, { video_mode: "paused", active_route: "relay", video_ready: false, control_ready: true });
+  s.native.connection = { video_mode: "paused", route_policy: "lan-first", lan_hint: "host.test" };
+  s.native.request = async (method, args, timeout) => {
+    calls.push({ method, args, timeout });
+    return { mime_type: "image/png", data: "AA==", metadata: { observation_id: "frame" } };
+  };
+  const { call } = await setup(t, "compact", { sessions });
+  const args = { session_id: s.id, operation: "screenshot" };
+  assert.equal((await call("remote_capture", { ...args, after_frame_id: 1 })).structuredContent.error.code, "GENERATION_REQUIRED");
+  assert.equal((await call("remote_capture", { ...args, route_policy: "auto" })).structuredContent.error.code, "INVALID_ARGUMENT");
+  const shot = await call("remote_capture", args);
+  assert.equal(shot.content[1].type, "image");
+  assert.deepEqual(shot.structuredContent.metadata, {
+    observation_id: "s_frame", video_mode: "paused", route_policy: "lan-first", active_route: "relay",
+  });
+  await call("remote_observe", { ...args, timeout_ms: 0 });
+  assert.deepEqual(calls, [
+    { method: "screenshot", args: {}, timeout: 6500 },
+    { method: "screenshot", args: { timeout_ms: 0 }, timeout: 3000 },
+  ]);
+});
+
+test("zero-frame saved and panel connections pass video and routing through native startup and recovery",
+  { skip: process.platform === "win32", timeout: 12000 }, async (t) => {
+    const store = await storeFor(t, [{ ...legacy, tags: ["lab"], permissions: { workspace_diag: true } }]);
+    store.password = async () => "";
+    // A local stdio peer deliberately never produces frames. Echo the actual CLI
+    // route flags separately from the session profile to catch dropped arguments.
+    const binary = store.directory + "/fixture-agent.cjs";
+    await writeFile(binary, `#!/usr/bin/env node
+const hello = { protocol: "crossdesk-automation/1", terminal_protocol: "ansi/1",
+  video_transport: "loopback-websocket/1", video_protocols: ["h264-annexb/1", "nv12/1"],
+  video_decoders: ["auto", "software"] };
+if (process.argv[2] === "doctor") {
+  console.log(JSON.stringify(Object.fromEntries(Object.entries(hello).map(([k,v]) => ["automation_" + k, v]))));
+} else {
+  require("node:fs").createReadStream(null, { fd: 3 }).resume();
+  const flag = name => process.argv[process.argv.indexOf(name) + 1];
+  const status = { state: "ready", control_ready: true, video_ready: false, frame_age_ms: null,
+    active_route: "relay", flags: [flag("--route-policy"), flag("--lan-hint")],
+    preview_supported: true, preview_fps: 1, settings: [] };
+  require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+    const { id, method, ...args } = JSON.parse(line);
+    if (method === "connect") status.video_mode = args.video_mode;
+    if (method === "video_settings") {
+      status.settings.push(args);
+      if (args.fps === 0) status.video_mode = "paused";
+      if (args.video_mode) status.video_mode = args.video_mode;
+    }
+    console.log(JSON.stringify({ id, ok: true, result: method === "hello" ? hello : status }));
+  });
+}
+`, { mode: 0o700 });
+    const lan_hint = "host.test:52888";
+    const sessions = new Sessions(store, "off", binary, undefined, "auto", { lan_hint });
+    t.after(() => sessions.close());
+    const { call } = await setup(t, "compact", { sessions });
+    const options = { route_policy: "lan-first", lan_hint, video_mode: "ai_throttle" };
+    const saved = (await call("remote_connect", { device_alias: legacy.alias, ...options })).structuredContent;
+    assert.equal(saved.state, "ready", JSON.stringify(saved.error));
+    assert.equal(saved.control_ready, true);
+    assert.equal(saved.video_ready, false);
+    assert.equal(saved.video_mode, options.video_mode);
+    assert.deepEqual(saved.flags, [options.route_policy, lan_hint]);
+    assert.deepEqual(saved.settings, []);
+    assert.deepEqual(saved.tags, ["lab"]);
+    assert.equal(saved.permissions.workspace_diag, true);
+    const session_id = saved.session_id;
+    const status = async () => (await call("remote_status", { operation: "get_session", session_id })).structuredContent;
+    const settings = (fps) => call("remote_act", { operation: "video_settings", session_id, fps });
+    assert.equal((await settings(7)).structuredContent.error.code, "INVALID_ARGUMENT");
+    assert.equal((await settings(0)).structuredContent.video_mode, "paused");
+    await sessions.setRecovery(session_id, true, 1);
+    const old = sessions.active.get(session_id);
+    Object.assign(old.status, { state: "failed", error: "connection_lost" });
+    const recovering = await status();
+    assert.equal(recovering.state, "reconnecting");
+    assert.equal(recovering.control_ready, false);
+    assert.equal(recovering.active_route, "unknown");
+    await old.recovering;
+    const next = await status();
+    assert.notEqual(next.session_id, session_id);
+    assert.equal(next.recovered_from, session_id);
+    assert.equal(next.video_mode, "paused");
+    assert.equal(next.route_policy, "lan-first");
+    assert.equal(next.lan_hint, lan_hint);
+    assert.equal(next.active_route, "relay");
+    assert.deepEqual(next.flags, saved.flags);
+    assert.ok(next.settings.every((p) => !("fps" in p)));
+    await sessions.disconnect(next.session_id);
+
+    const panel = await call("remote_connect", { video_mode: "ai_throttle" });
+    const view = sessions.view(panel.structuredContent.view_id);
+    const connected = await sessions.connectUI(view, { device_alias: legacy.alias, route_policy: "turn-tcp" });
+    assert.equal(connected.video_mode, "ai_throttle");
+    assert.equal(connected.flags[0], "turn-tcp");
+    assert.equal(view.pendingVideo, undefined);
+  });

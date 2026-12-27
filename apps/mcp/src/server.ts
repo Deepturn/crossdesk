@@ -27,6 +27,7 @@ import {
   alias,
   mode,
   videoMode,
+  connectionOptions,
   type ToolsetMode,
   action,
   actionWait,
@@ -184,7 +185,7 @@ export function createServer(
   add(
     "crossdesk_open",
     z.strictObject({ device_alias: alias.optional() }),
-    "Open the local authorization panel. Open browser_launch_url immediately without reading it. Never ask for passwords in chat.",
+    "Open authorization panel. Never ask for passwords.",
     async (p, ctx) => {
       if (p.device_alias) await sessions.store.device(p.device_alias);
       const v = sessions.create(
@@ -201,7 +202,7 @@ export function createServer(
   add(
     "crossdesk_open_browser",
     z.strictObject({ view_id: id.optional() }),
-    "Open a browser panel or renew an expired launcher by view_id without reconnecting.",
+    "Open or renew by view_id without reconnecting.",
     async (p, ctx) => {
       if (!["auto", "browser"].includes(sessions.policy))
         throw new Failure("PANEL_POLICY_DENIED");
@@ -222,7 +223,7 @@ export function createServer(
   add(
     "crossdesk_list_devices",
     deviceFilter,
-    "List saved devices matching all tags and permissions. No credentials or online discovery.",
+    "Match all tags and permissions.",
     async (p) => output({ devices: await sessions.store.list(p) }),
     { readOnly: true },
   );
@@ -230,10 +231,11 @@ export function createServer(
     "crossdesk_connect",
     z.strictObject({
       device_alias: alias,
+      ...connectionOptions.shape,
       mode: mode.default("observe"),
       display_index: z.int().min(0).max(63).default(0),
     }),
-    "Connect a saved authorized alias. Open browser_launch_url even when ready. On AUTH_REQUIRED use the local panel.",
+    "Saved alias only. Open browser_launch_url even when ready.",
     async (p, ctx) => {
       const selected = sessions.choose(supported(ctx), !!host(ctx));
       // Reserve panel capacity before starting a connection. Once connected,
@@ -246,6 +248,8 @@ export function createServer(
           p.mode,
           p.display_index,
           ctx.mcpReq.signal,
+          p.mode === "control",
+          parse(connectionOptions, p),
         );
       } catch (error) {
         sessions.views.delete(v.id);
@@ -271,7 +275,7 @@ export function createServer(
       wait_ms: z.int().min(0).max(25000).optional(),
       unlock_request_id: id.optional(),
     }),
-    "Supply session_id or view_id. Poll connection, recovery or unlock_request_id for up to 25000 ms.",
+    "Poll connection, recovery or unlock (0–25000 ms).",
     async (p, ctx) => {
       if (!!p.session_id === !!p.view_id)
         throw new Failure("SELECT_ONE_SESSION");
@@ -291,7 +295,7 @@ export function createServer(
     max_nodes: z.int().min(1).max(128).default(128), max_depth: z.int().min(0).max(16).default(8),
   }).refine((p) => (p.snapshot_id === undefined) === (p.element_id === undefined) &&
     !(p.snapshot_id && p.pid !== undefined)),
-    "Inspect windows or UI tree by pid or snapshot_id + element_id. Snapshots expire in 30s.",
+    "Inspect windows/tree. Snapshots last 30s.",
     async (p, ctx) => output(await sessions.desktop(p, ctx.mcpReq.signal)), { readOnly: true });
   const target = { snapshot_id: id, element_id: z.int().min(0).max(127) };
   add("crossdesk_desktop_action", z.strictObject({ session_id: id, operation_id: id,
@@ -306,7 +310,7 @@ export function createServer(
         .refine((value) => /^https?:\/\//.test(value)) }),
     ]),
   }),
-    "Control a window or element, launch an app or open HTTP(S). Snapshots are consumed. Verify afterward.",
+    "Consumes snapshot. Verify afterward.",
     async (p, ctx) => output(await sessions.desktop(p, ctx.mcpReq.signal)));
   add("crossdesk_wait_ui", z.strictObject({ session_id: id,
     scope: z.enum(["tree", "windows"]).default("tree"), pid: z.int().min(0).max(2147483647).optional(),
@@ -314,33 +318,33 @@ export function createServer(
     condition: z.enum(["present", "absent"]).default("present"), case_sensitive: z.boolean().default(false),
     timeout_ms: z.int().min(0).max(25000).default(5000),
   }).refine((p) => !!p.text || !!p.role),
-    "Wait for text or role. An incomplete tree cannot confirm absence.",
+    "Match text or role. Partial trees cannot prove absence.",
     async (p, ctx) => output(await sessions.waitUI(p, ctx.mcpReq.signal)), { readOnly: true });
   add("crossdesk_audio", z.strictObject({ session_id: id, enabled: z.boolean() }),
-    "Toggle remote audio. Panel playback requires user action.",
+    "Toggle audio. User starts playback.",
     async (p, ctx) => output(await sessions.audio(p, false, ctx.mcpReq.signal)));
   add("crossdesk_audio_capture", z.strictObject({ session_id: id, duration_ms: z.int().min(100).max(10000).default(3000) }),
-    "Capture a bounded mono WAV and restore audio settings.",
+    "Record mono WAV (100–10000 ms).",
     async (p, ctx) => output(await sessions.audio(p, true, ctx.mcpReq.signal)), { readOnly: true });
   add("crossdesk_list_sessions", z.strictObject({}),
-    "List active sessions, displays and control state.",
+    "List sessions and routes.",
     async () => output(await sessions.listSessions()), { readOnly: true });
   add("crossdesk_set_recovery", z.strictObject({ session_id: id, enabled: z.boolean(),
     max_attempts: z.int().min(1).max(5).default(3) }),
-    "Toggle bounded recovery for a saved authorized device. Use the new session_id and a fresh screenshot.",
+    "Saved devices only. Refresh session_id and screenshot.",
     async (p) => output(await sessions.setRecovery(p.session_id, p.enabled, p.max_attempts)));
   add("crossdesk_capture_displays", z.strictObject({ session_id: id,
     display_indices: z.array(z.int().min(0).max(63)).min(1).max(8)
       .refine((values) => new Set(values).size === values.length).optional(),
     max_edge: z.int().min(64).max(2048).default(1024) }),
-    "Capture displays and restore selection. capture_id lasts 30s.",
+    "Capture and restore. Valid for 30s.",
     async (p, ctx) => output(await sessions.captureDisplays(p, ctx.mcpReq.signal)));
   add("crossdesk_drag_across", z.strictObject({ session_id: id, operation_id: id, capture_id: id,
     path: z.array(z.strictObject({ display_index: z.int().min(0).max(63),
       x: z.number().finite().min(0).max(8192), y: z.number().finite().min(0).max(8192) })).min(2).max(32),
     button: z.enum(["left", "right", "middle"]).default("left"),
     duration_ms: z.int().min(100).max(10000).default(500) }),
-    "Drag using coordinates from matching capture_id images.",
+    "Use capture_id coordinates.",
     async (p, ctx) => output(await sessions.dragAcross(p, ctx.mcpReq.signal)));
   add("crossdesk_video_settings", z.strictObject({ session_id: id,
     video_mode: videoMode.optional(),
@@ -348,12 +352,12 @@ export function createServer(
     width: z.int().min(2).max(3840).refine((value) => value % 2 === 0).optional(),
     height: z.int().min(2).max(2160).refine((value) => value % 2 === 0).optional(),
     quality: z.int().min(0).max(2).optional(), max_bitrate_bps: z.int().min(128000).max(100000000).optional() }),
-    "Adjust preview after releasing held inputs. Check acceptance.",
+    "Release inputs first. fps=0 pauses. ai_throttle uses 30 FPS on takeover, 0 idle.",
     async (p, ctx) => output(await sessions.videoSettings(p, ctx.mcpReq.signal)));
   add(
     "crossdesk_screenshot",
     screenshot,
-    "Capture PNG. Use its coordinates for input. after_frame_id requires generation.",
+    "PNG on demand. after_frame_id needs generation.",
     async (p, ctx) => output(await sessions.screenshot(p, ctx.mcpReq.signal)),
     { readOnly: true },
   );
@@ -367,7 +371,7 @@ export function createServer(
       observe_after: z.boolean().default(true),
       wait: actionWait.optional(),
     }).refine((p) => !p.wait || p.observe_after),
-    "Use a fresh observation. Sequence only fixed inputs. Optional wait requires observe_after. Never replay uncertain input.",
+    "Fresh observation only. Wait needs observe_after. Never replay uncertain input.",
     async (p, ctx) => output(await sessions.action(p, ctx.mcpReq.signal)),
   );
   add(
@@ -378,7 +382,7 @@ export function createServer(
       observation_id: id,
       use_saved: z.boolean().default(true),
     }),
-    "Focus the lock field and screenshot first. Use saved secret or local panel only. Poll unlock_request_id and verify visually.",
+    "Focus lock field and screenshot first. Poll unlock_request_id and verify.",
     async (p, ctx) => {
       let v = [...sessions.views.values()].find((view) => view.session === p.session_id);
       const created = !v;
@@ -400,80 +404,80 @@ export function createServer(
       condition: z.enum(["changed", "stable"]),
       stable_ms: z.int().min(100).max(5000).default(500),
       timeout_ms: z.int().min(0).max(25000).default(5000) }),
-    "Wait for region change or stability. Returns a fresh image on match.",
+    "Capture on match.",
     async (p, ctx) => output(await sessions.waitFor(p, ctx.mcpReq.signal)),
     { readOnly: true },
   );
   add(
     "crossdesk_set_control",
     z.strictObject({ session_id: id, enabled: z.boolean() }),
-    "Toggle authorized control. Cannot override human pause.",
+    "Respect human pause.",
     async (p) => output(await sessions.control(p.session_id, p.enabled)),
   );
   add("crossdesk_clipboard_get", z.strictObject({ session_id: id }),
-    "Read text clipboard with control authorization.",
+    "Read text with control grant.",
     async (p, ctx) => output(await sessions.clipboard({ ...p, operation: "get" }, ctx.mcpReq.signal)),
     { readOnly: true });
   const filePath = z.string().max(4096).refine((path) => !path.includes("\0"));
   add("crossdesk_files_list", z.strictObject({ session_id: id, path: filePath.default(""),
     request_id: z.int().min(1).max(4294967295).optional(), offset: z.int().min(0).default(0) }),
-    "List directory (home by default, @roots for roots). Continue with request_id and next_offset.",
+    "Home or @roots. Page by request_id and next_offset.",
     async (p, ctx) => output(await sessions.files({ ...p, operation: "list" }, ctx.mcpReq.signal)),
     { readOnly: true });
   add("crossdesk_files_transfer", z.strictObject({ session_id: id, operation_id: id,
     direction: z.enum(["upload", "download"]), paths: z.array(filePath.min(1)).min(1).max(256),
     destination: filePath.min(1) }),
-    "Transfer absolute paths into an existing directory. Poll files_status by operation_id.",
+    "Absolute paths. Poll files_status.",
     async (p, ctx) => {
       const { direction, ...args } = p;
       return output(await sessions.files({ ...args, operation: direction }, ctx.mcpReq.signal));
     });
   add("crossdesk_files_status", z.strictObject({ session_id: id, operation_id: id,
     offset: z.int().min(0).default(0) }),
-    "Poll transfer until completed, failed or cancelled.",
+    "Poll transfer.",
     async (p, ctx) => output(await sessions.files({ ...p, operation: "status" }, ctx.mcpReq.signal)),
     { readOnly: true });
   add("crossdesk_files_cancel", z.strictObject({ session_id: id, operation_id: id }),
-    "Cancel transfer and discard unfinished staging files.",
+    "Discard unfinished transfer.",
     async (p, ctx) => output(await sessions.files({ ...p, operation: "cancel" }, ctx.mcpReq.signal)));
   add("crossdesk_system_status", z.strictObject({ session_id: id }),
-    "Inspect lock state and secure desktop support.",
+    "Check lock and secure desktop.",
     async (p, ctx) => output(await sessions.system({ ...p, command: "status" }, ctx.mcpReq.signal)),
     { readOnly: true });
   add("crossdesk_release_inputs", z.strictObject({ session_id: id }),
-    "Cancel current input and release all held keys/buttons.",
+    "Release held keys/buttons.",
     async (p) => output(await sessions.releaseInputs(p.session_id)));
   add("crossdesk_system_command", z.strictObject({ session_id: id, operation_id: id,
     command: z.enum(["lock", "send_sas"]) }),
-    "Lock or request Windows secure attention. Verify status afterward.",
+    "Lock or send Windows SAS. Verify.",
     async (p, ctx) => output(await sessions.system(p, ctx.mcpReq.signal)));
   add("crossdesk_clipboard_set", z.strictObject({ session_id: id, operation_id: id,
     text: z.string().max(16384).refine((text) => Buffer.byteLength(text) <= 16384 && !text.includes("\0")) }),
-    "Set or clear text clipboard.",
+    "Write or clear text.",
     async (p, ctx) => output(await sessions.clipboard({ ...p, operation: "set" }, ctx.mcpReq.signal)));
   add(
     "crossdesk_select_display",
     z.strictObject({ session_id: id, display_index: z.int().min(0).max(63) }),
-    "Select display. Capture a fresh observation before input.",
+    "Refresh screenshot afterward.",
     async (p) => output(await sessions.display(p.session_id, p.display_index)),
   );
   add(
     "crossdesk_disconnect",
     z.strictObject({ session_id: id }),
-    "Disconnect and release inputs and previews.",
+    "Disconnect and release inputs.",
     async (p) => output(await sessions.disconnect(p.session_id)),
   );
-  add("crossdesk_exec", execCommand, "Run an authorized workspace command once. Query by operation_id.",
+  add("crossdesk_exec", execCommand, "Run once per operation_id.",
     async (p, ctx) => output(await sessions.execCommand(p, ctx.mcpReq.signal)));
-  add("crossdesk_exec_status", execStatus, "Poll status, read output or cancel by operation_id.",
+  add("crossdesk_exec_status", execStatus, "Poll, read output or cancel.",
     async (p, ctx) => output(await sessions.execStatus(p, ctx.mcpReq.signal)));
-  add("crossdesk_fs", fsOp, "Read path or grep pattern with workspace_diag. Writes and transfers require workspace_exec and operation_id. Transfers use paths and destination.",
+  add("crossdesk_fs", fsOp, "Reads need workspace_diag. Writes need workspace_exec and operation_id. Transfer paths to destination.",
     async (p, ctx) => output(await sessions.fsOp(p, ctx.mcpReq.signal)));
-  add("crossdesk_tunnel", tunnelOp, "Manage authorized tunnels. Forward to target_host and target_port. Close by tunnel_id.",
+  add("crossdesk_tunnel", tunnelOp, "Forward to target_host and target_port. Close by tunnel_id.",
     async (p, ctx) => output(await sessions.tunnelOp(p, ctx.mcpReq.signal)));
-  add("crossdesk_vpn_health", vpnHealth, "Check the saved VPN profile.",
+  add("crossdesk_vpn_health", vpnHealth, "Check saved VPN.",
     async (p, ctx) => output(await sessions.vpnHealth(p, ctx.mcpReq.signal)), { readOnly: true });
-  add("crossdesk_browser", browserOp, "Use browser_bridge. Click/fill by selector, fill with value, evaluate expression.",
+  add("crossdesk_browser", browserOp, "Click/fill by selector, fill with value, evaluate expression.",
     async (p, ctx) => output(await sessions.browserOp(p, ctx.mcpReq.signal)));
   for (const [name, schema] of Object.entries(uiSchemas)) {
     add(
@@ -556,7 +560,7 @@ export function createServer(
     tools: [...definitions.values()]
       .filter((d) => !d.app || apps(ctx))
       .map((d) => {
-        const schema = d.listing ?? inputSchema(d.schema);
+        const schema = d.listing ?? inputSchema(d.schema, toolset === "full" && !d.app);
         if (d.name === "crossdesk_get_session")
           schema.oneOf = [
             { required: ["session_id"] },
@@ -583,7 +587,10 @@ export function createServer(
   }));
   server.server.setRequestHandler("tools/call", async (req, ctx) => {
     try {
-      const d = definitions.get(req.params.name);
+      // Track B clients may still call the original capture group name.
+      const name = toolset === "compact" && req.params.name === "remote_observe"
+        ? "remote_capture" : req.params.name;
+      const d = definitions.get(name);
       if (!d || (d.app && !apps(ctx))) throw new Failure("UNKNOWN_TOOL");
       if (Buffer.byteLength(JSON.stringify(req.params.arguments ?? {})) > 65536)
         throw new Failure("MESSAGE_TOO_LARGE");
