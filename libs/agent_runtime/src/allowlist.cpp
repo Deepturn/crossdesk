@@ -230,8 +230,7 @@ AgentRuntimeConfig ValidateConfig(AgentRuntimeConfig config) {
   if (config.browser_cdp_host != "127.0.0.1" ||
       config.browser_cdp_port < 1 || config.browser_cdp_port > 65535)
     throw std::invalid_argument("Invalid loopback CDP endpoint");
-  if (config.allow_exec || config.allow_browser)
-    throw std::invalid_argument("Execution and browser access are unavailable");
+  if (config.allow_browser) throw std::invalid_argument("Browser access is unavailable");
   (void)TunnelPolicy(config);
   // Pin the administrator's grant at startup. Re-resolving a replaced root
   // symlink on each request could silently grant a different directory.

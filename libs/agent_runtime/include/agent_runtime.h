@@ -139,11 +139,14 @@ Json DiagnosticFiles(const AgentRuntimeConfig& config, const Json& params,
                      const std::atomic<bool>& cancelled);
 Json VpnHealth(const AgentRuntimeConfig::VpnProfile& profile, const Json& params);
 
-class DiagnosticJobs {
+// Jobs belong to the runtime. A controller's transport ID can change on reconnect.
+class JobManager {
  public:
-  DiagnosticJobs();
-  ~DiagnosticJobs();
-  Json Request(const std::string& peer, const std::string& method, const Json& params);
+  explicit JobManager(const AgentRuntimeConfig& config);
+  ~JobManager();
+  void Stop();
+  Json Request(const std::string& method, const Json& params,
+               const std::atomic<bool>& disconnected);
 
  private:
   struct State;

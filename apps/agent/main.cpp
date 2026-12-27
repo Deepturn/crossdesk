@@ -52,7 +52,7 @@ namespace fs = std::filesystem;
 volatile std::sig_atomic_t interrupted = 0;
 void Interrupt(int) { interrupted = 1; }
 
-constexpr char kHelp[] = R"(crossdesk-agent 0.2.0 | diagnostics and static TCP forwarding
+constexpr char kHelp[] = R"(crossdesk-agent 0.2.0 | diagnostics, background jobs and static TCP forwarding
 Usage: crossdesk-agent --server HOST --password-file PATH [options]
   --config JSON_FILE       JSON object with snake_case option names
   --server HOST            Self-hosted WSS signaling endpoint
@@ -63,6 +63,8 @@ Usage: crossdesk-agent --server HOST --password-file PATH [options]
   --turn-mode auto|udp|tcp TURN policy (default auto)
   --state-dir PATH         Private identity directory (default .crossdesk-agent)
   --allow-diag             Enable fixed read-only diagnostics and published logs
+  --allow-exec             Allow authenticated controllers to run arbitrary shell commands
+                           as the agent user (JSON allow_exec, default false)
   --fs-roots CSV           Absolute read directories (requires --allow-diag)
   --fs-write-roots CSV     Absolute patch/rollback directories (disabled by default)
                            JSON keys fs_roots and fs_write_roots take string arrays
@@ -73,7 +75,7 @@ Usage: crossdesk-agent --server HOST --password-file PATH [options]
   --audit-log PATH         JSONL audit path (default STATE_DIR/audit.jsonl)
   --vpn-profile JSON       Local fixed VPN health checks
   --help                   Show this help
-Unavailable: --allow-exec, --allow-browser, --cdp-port.
+Unavailable: --allow-browser, --cdp-port.
 )";
 
 void Require(bool ok, const char* reason) {
@@ -106,9 +108,12 @@ Options ParseOptions(int argc, char** argv) {
     Require(name.rfind("--", 0) == 0, "Expected a long option");
     name.erase(0, 2);
     std::replace(name.begin(), name.end(), '-', '_');
-    if (name == "allow_diag" || name == "allow_tunnel") { overrides[name] = true; continue; }
-    if (name == "allow_exec" || name == "allow_browser" || name == "cdp_port")
-      throw std::runtime_error("Execution and browser access are unavailable");
+    if (name == "allow_diag" || name == "allow_exec" || name == "allow_tunnel") {
+      overrides[name] = true;
+      continue;
+    }
+    if (name == "allow_browser" || name == "cdp_port")
+      throw std::runtime_error("Browser access is unavailable");
     Require(++i < argc, "Missing option value");
     std::string value = argv[i];
     if (name == "config") {
@@ -182,6 +187,8 @@ Options ParseOptions(int argc, char** argv) {
           result.password.find_first_of("\r\n") == std::string::npos, "Invalid password");
   auto& options = result.runtime;
   options.allow_diag = config.value("allow_diag", false);
+  Require(!config.contains("allow_exec") || config.at("allow_exec").is_boolean(),
+          "Expected boolean allow_exec");
   options.allow_exec = config.value("allow_exec", false);
   options.allow_browser = config.value("allow_browser", false);
   Require(!config.contains("allow_tunnel") || config.at("allow_tunnel").is_boolean(),

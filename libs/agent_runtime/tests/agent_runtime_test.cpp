@@ -23,6 +23,8 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
+#include <csignal>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -132,8 +134,8 @@ struct Transport {
     return response;
   }
 
-  Json Result(const std::string& method, Json params) {
-    const auto response = Call(method, std::move(params));
+  Json Result(const std::string& method, Json params, const std::string& peer = "alice") {
+    const auto response = Call(method, std::move(params), peer);
     Check(response.at("ok") == true, "unexpected RPC rejection");
     return response.at("result");
   }
@@ -202,7 +204,8 @@ void TestDiagnostics(const fs::path& audit) {
   Check(first.at("status") == "completed" && !first.at("stdout").empty(), "diagnostic");
   t.runtime.DisconnectPeer("alice");
   Check(t.Result("exec_run", run).at("job_id") == first.at("job_id"), "duplicate operation");
-  Denied(t.Call("exec_status", {{"job_id", first.at("job_id")}}, "bob"), "JOB_NOT_FOUND");
+  Check(t.Result("exec_status", {{"job_id", first.at("job_id")}}, "bob").at("status") ==
+        "completed", "reconnected diagnostic");
   Denied(t.Call("exec_run", {{"command", "uname"}, {"operation_id", "retry"}}), "OPERATION_CONFLICT");
   Json query{{"operation_id", "retry"}};
   Check(t.Result("exec_output", query).at("stdout") == first.at("stdout"), "read output");
@@ -210,7 +213,21 @@ void TestDiagnostics(const fs::path& audit) {
   Check(t.Result("exec_cancel", query).at("status") == "completed", "terminal state");
   auto async = t.Result("exec_run", {{"command", "uname"}, {"timeout_ms", 0}});
   Check(async.at("status") == "running", "async job");
+  Denied(t.Call("exec_run", {{"mode", "exec"}, {"command", "hostname"}}), "EXEC_DISABLED");
+  auto sleep = t.Result("exec_run", {{"mode", "diagnostic"}, {"command", "sleep 1"},
+                                     {"operation_id", "nap"}, {"timeout_ms", 10}});
+  Check(sleep.at("status") == "running" && sleep.at("exit_code") == -1, "diagnostic sleep");
+  for (auto name : {"uname", "whoami", "uptime", "df", "ps", "ip", "ss", "route", "date"}) {
+    auto result = t.Result("exec_run", {{"mode", "diagnostic"}, {"command", name}});
+    Check(result.at("status") == "completed" && result.at("exit_code") == 0, name);
+  }
+  auto slept = t.Result("exec_run", {{"command", "sleep 1"}, {"operation_id", "nap"}});
+  Check(slept.at("job_id") == sleep.at("job_id") && slept.at("status") == "completed" &&
+        slept.at("duration_ms") >= 950, "sleep duration");
   for (auto text : {"hostname;foo", "whoami && bar", "uname | x", "$(foo)", "hostname\nfoo",
+                    "; id", "echo ok && id", "cat | grep", "hostname; id", "sleep 1 && id",
+                    "sleep", "sleep 0", "sleep 31", "sleep -1", "sleep 1.5", "sleep 1 2",
+                    "date -s now", "route add", "ip link set", "hostname newname", "ps (id)",
                     "hostname>test", "hostname<&1", "hostname || foo", "hostname \x60 foo"})
     Denied(t.Call("exec_run", {{"command", text}}), "COMMAND_NOT_ALLOWLISTED");
   t.Submit(FrameType::Open, 81, R"({"host":"private-test-host","port":42})");
@@ -296,7 +313,7 @@ void TestAllowlist() {
   Check(policy.Target("anyport", 65535) == "anyport" && policy.Target("anyport", 0).empty() &&
         !policy.Target("2001:db8::1", 22).empty(), "wildcard port and exact IPv6");
   config.allow_exec = true;
-  invalid();
+  Check(agent_detail::ValidateConfig(config).allow_exec, "exec opt-in");
   config.allow_exec = false;
   config.allow_browser = true;
   invalid();
@@ -652,6 +669,160 @@ std::string Contents(const fs::path& path) {
   return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
 }
 
+void TestExec(const fs::path& dir) {
+  AgentRuntimeConfig config;
+  config.allow_exec = true;
+  const auto audit = dir / "exec.jsonl";
+  config.audit_log_path = audit.string();
+  Transport t(config);
+  Check(t.runtime.Capabilities().at("exec") && !t.runtime.Capabilities().at("diag"), "exec only");
+  Denied(t.Call("exec_run", {{"mode", "diagnostic"}, {"command", "hostname"}}), "DIAG_DISABLED");
+  Denied(t.Call("vpn_health", Json::object()), "DIAG_DISABLED");
+  for (Json timeout : {Json(-1), Json(60001), Json(1.5), Json(true)})
+    Denied(t.Call("exec_run", {{"mode", "exec"}, {"command", "date"}, {"timeout_ms", timeout}}),
+           "INVALID_ARGUMENT");
+  for (const auto& bad : {dir / "absent", audit})
+    Denied(t.Call("exec_run", {{"mode", "exec"}, {"command", "date"}, {"cwd", bad.string()}}),
+           "INVALID_ARGUMENT");
+#ifdef _WIN32
+  const auto command = "Start-Sleep 1; Write-Output ASYNC_RESUME_OK";
+  const auto once = "[IO.File]::AppendAllText('runs', 'x'); [Console]::Error.Write('warning'); exit 7";
+  const auto long_sleep = "Start-Sleep 30";
+#else
+  const auto command = "sleep 1 && echo ASYNC_RESUME_OK";
+  const auto once = "printf x >> runs; printf warning >&2; exit 7";
+  const auto long_sleep = "trap '' TERM; echo $$; sleep 30; echo never";
+#endif
+  const Json run{{"mode", "exec"}, {"command", command}, {"timeout_ms", 50},
+                 {"operation_id", "resume"}};
+  const auto first = t.Result("exec_run", run, "ctl-1");
+  const auto id = first.at("job_id").get<std::string>();
+  Check(first.at("status") == "running" && first.at("exit_code") == -1 &&
+        first.at("duration_ms") >= 45 && !first.at("truncated") &&
+        id.size() == 36 && id.compare(0, 4, "job_") == 0 &&
+        id.find_first_not_of("0123456789abcdef", 4) == std::string::npos, "async job ID");
+  t.runtime.DisconnectPeer("ctl-1");
+  ++t.epoch;
+  const Json query{{"job_id", id}};
+  Check(t.Result("exec_run", run, "ctl-2").at("job_id") == id, "retry running job");
+  auto conflict = run;
+  conflict["command"] = "echo changed";
+  Denied(t.Call("exec_run", conflict, "ctl-2"), "OPERATION_CONFLICT");
+  Denied(t.Call("exec_cancel", {{"operation_id", "resume"}, {"command", "other"}}, "ctl-2"),
+         "OPERATION_CONFLICT");
+  const auto deadline = Clock::now() + 5s;
+  std::string output;
+  for (;;) {
+    const auto status = t.Result("exec_status", query, "ctl-2");
+    const auto chunk = t.Result("exec_output", query, "ctl-2");
+    output += chunk.at("stdout").get<std::string>();
+    if (status.at("status") != "running") {
+      Check(status.at("status") == "completed" && chunk.at("exit_code") == 0, "resumed exit");
+      break;
+    }
+    Check(Clock::now() < deadline, "job did not finish");
+    std::this_thread::sleep_for(25ms);
+  }
+  Check(output.find("ASYNC_RESUME_OK") != std::string::npos &&
+        output.find("ASYNC_RESUME_OK") == output.rfind("ASYNC_RESUME_OK"), "resumed output");
+  Check(t.Result("exec_output", {{"operation_id", "resume"}}, "ctl-2").at("stdout") == "",
+        "stdout drained");
+  Check(t.Result("exec_run", run, "ctl-2").at("job_id") == id, "retry completed job");
+
+  Json write{{"mode", "exec"}, {"command", once}, {"operation_id", "once"}, {"cwd", dir.string()}};
+  auto failed = t.Result("exec_run", write);
+  Check(failed.at("exit_code") == 7 && failed.at("status") == "failed" &&
+        failed.at("job_id") != id, "nonzero exit");
+  Check(t.Result("exec_run", write, "ctl-2").at("job_id") == failed.at("job_id") &&
+        Contents(dir / "runs") == "x", "cwd or duplicate side effects");
+  Json by_op{{"operation_id", "once"}};
+  Check(t.Result("exec_output", by_op, "ctl-2").at("stderr").get<std::string>().find("warning")
+            != std::string::npos && t.Result("exec_output", by_op).at("stderr") == "", "stderr drain");
+  write["cwd"] = dir.parent_path().string();
+  Denied(t.Call("exec_run", write), "OPERATION_CONFLICT");
+#ifndef _WIN32
+  auto capped = t.Result("exec_run", {{"mode", "exec"},
+      {"command", "printf diagnostic >&2; printf '%*s' 2300000 x"}});
+  Check(capped.at("truncated") && capped.at("status") == "completed" &&
+        capped.at("stdout").get_ref<const std::string&>().size() +
+        capped.at("stderr").get_ref<const std::string&>().size() == 2 * 1024 * 1024,
+        "shared output cap or stderr changed exit status");
+#endif
+  // Lose the original RPC before the caller receives a job ID. A second
+  // session can recover by operation ID while the original RPC is waiting.
+  Json pending{{"mode", "exec"}, {"command", long_sleep},
+               {"operation_id", "slow"}, {"timeout_ms", 60000}};
+  t.Submit(FrameType::RpcReq, 0,
+           Json{{"id", 41}, {"method", "exec_run"}, {"params", pending}}.dump(), "ctl-1");
+  const Json lookup{{"operation_id", "slow"}};
+  const auto ready = Clock::now() + 3s;
+  Json slow;
+  for (;;) {
+    auto response = t.Call("exec_status", lookup, "ctl-2");
+    if (response.at("ok")) {
+      slow = response.at("result");
+#ifdef _WIN32
+      if (slow.at("duration_ms") >= 100) break;
+#else
+      if (slow.at("stdout") != "") break;
+#endif
+    } else {
+      Denied(response, "JOB_NOT_FOUND");
+    }
+    Check(Clock::now() < ready, "missing in-flight job");
+    std::this_thread::sleep_for(10ms);
+  }
+  Check(slow.at("status") == "running", "long job");
+  t.runtime.DisconnectPeer("ctl-1");
+  const Json slow_id{{"job_id", slow.at("job_id")}};
+  pending["timeout_ms"] = 0;
+  Check(t.Result("exec_run", pending, "ctl-2").at("job_id") == slow.at("job_id"),
+        "lost RPC launched another job");
+  auto partial = t.Result("exec_output", slow_id, "ctl-2");
+  Check(partial.at("status") == "running" && partial.at("exit_code") == -1, "live output");
+  auto start = Clock::now();
+  auto cancelled = t.Result("exec_cancel", slow_id, "ctl-2");
+  Check(cancelled.at("status") == "cancelled" && Clock::now() - start < 1s, "cancel deadline");
+  Check(t.Result("exec_status", {{"operation_id", "slow"}}).at("status") == "cancelled",
+        "cancelled state");
+#ifndef _WIN32
+  const auto pid = std::stoi(partial.at("stdout").get<std::string>());
+  Check(pid > 1 && kill(pid, 0) == -1 && errno == ESRCH, "unreaped child");
+  while (kill(-pid, 0) == 0 && Clock::now() - start < 1s) std::this_thread::sleep_for(10ms);
+  Check(kill(-pid, 0) == -1 && errno == ESRCH, "surviving process group");
+#endif
+  bool saw_run = false, saw_cancel = false;
+  std::ifstream rows(audit);
+  for (std::string line; std::getline(rows, line);) {
+    auto row = Json::parse(line);
+    Check(line.find("ASYNC_RESUME_OK") == std::string::npos && line.find("warning") == std::string::npos &&
+          line.find(id) == std::string::npos, "sensitive job audit");
+    if (row.at("action") == "exec_run" && row.at("peer_id") == "ctl-1" && row.at("outcome") == "OK")
+      saw_run = true;
+    if (row.at("action") == "exec_cancel" && row.at("peer_id") == "ctl-2" && row.at("outcome") == "OK")
+      saw_cancel = true;
+  }
+  Check(saw_run && saw_cancel, "missing job audit");
+  t.Result("exec_run", {{"mode", "exec"}, {"command", long_sleep}, {"timeout_ms", 50}});
+  start = Clock::now();
+  t.runtime.Stop();
+  Check(Clock::now() - start < 1s, "stop with active process");
+  std::cout << "exec reconnect, deduplication, output drains and cancellation passed\n";
+}
+
+void TestJobEviction() {
+  AgentRuntimeConfig config;
+  config.allow_diag = true;
+  Transport t(config);
+  auto active = t.Result("exec_run", {{"command", "sleep 30"}, {"timeout_ms", 0}});
+  auto first = t.Result("exec_run", {{"command", "hostname"}});
+  for (int i = 0; i < 127; ++i)
+    Check(t.Result("exec_run", {{"command", "uname"}}).at("status") == "completed", "cache fill");
+  Denied(t.Call("exec_status", {{"job_id", first.at("job_id")}}), "JOB_NOT_FOUND");
+  Check(t.Result("exec_cancel", {{"job_id", active.at("job_id")}}).at("status") == "cancelled",
+        "eviction lost running job");
+}
+
 void TestRootValidation(const fs::path& dir) {
   for (auto member : {&AgentRuntimeConfig::fs_roots, &AgentRuntimeConfig::fs_write_roots}) {
     AgentRuntimeConfig config;
@@ -814,6 +985,8 @@ int main() {
     Scratch tmp;
     TestTransport();
     TestDiagnostics(tmp.dir / "audit.jsonl");
+    TestExec(tmp.dir);
+    TestJobEviction();
     TestLocalProbe();
     TestAllowlist();
     TestTunnelDenials(tmp.dir / "reject.jsonl");

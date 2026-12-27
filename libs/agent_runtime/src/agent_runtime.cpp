@@ -60,7 +60,7 @@ struct AgentRuntime::Impl {
   const SendMuxFrameFn send;
   const QueuedBytesFn queued;
   const SessionEpochFn epoch;
-  std::unique_ptr<agent_detail::DiagnosticJobs> jobs;
+  agent_detail::JobManager jobs{config};
   std::mutex audit_mutex;
   std::deque<std::pair<std::string, Json>> recent;
   std::unique_ptr<agent_detail::TunnelEgress> tunnels;
@@ -81,11 +81,10 @@ struct AgentRuntime::Impl {
         queued(std::move(backlog)), epoch(std::move(generation)) {
     if (!send || !queued) throw std::invalid_argument("Missing agent transport");
     try {
-      if (config.allow_diag) jobs = std::make_unique<agent_detail::DiagnosticJobs>();
       if (config.allow_tunnel)
         tunnels = std::make_unique<agent_detail::TunnelEgress>(config, send, queued, epoch,
             [this](const std::string& peer, Json row) { Audit(peer, std::move(row)); });
-      const int count = config.allow_diag ? 4 : 1;
+      const int count = config.allow_diag || config.allow_exec ? 4 : 1;
       for (int i = 0; i < count; ++i) workers.emplace_back([this] { Run(); });
     } catch (...) {
       Stop();
@@ -104,6 +103,7 @@ struct AgentRuntime::Impl {
       }
       wake.notify_all();
       retry.notify_all();
+      jobs.Stop();
       for (auto& worker : workers) worker.join();
       tunnels.reset();
     });
@@ -227,8 +227,6 @@ struct AgentRuntime::Impl {
 
   Json Request(Session& session, const std::string& method, const Json& params) {
     if (method == "browser") throw Error{"BROWSER_DISABLED"};
-    if (method == "exec_run" && params.value("mode", "") == "exec")
-      throw Error{"EXEC_DISABLED"};
     if (method == "fs") return agent_detail::DiagnosticFiles(config, params, session.cancelled);
     if (method == "tunnel_list" && (tunnels || config.allow_diag)) {
       Json streams = tunnels ? tunnels->List(session.shared_from_this()) : Json::array();
@@ -238,9 +236,11 @@ struct AgentRuntime::Impl {
         if (peer == session.peer) entries.push_back(row);
       return {{"streams", std::move(streams)}, {"audit", std::move(entries)}};
     }
-    if (!config.allow_diag) throw Error{"DIAG_DISABLED"};
-    if (method == "vpn_health") return agent_detail::VpnHealth(config.vpn_profile, params);
-    return jobs->Request(session.peer, method, params);
+    if (method == "vpn_health") {
+      if (!config.allow_diag) throw Error{"DIAG_DISABLED"};
+      return agent_detail::VpnHealth(config.vpn_profile, params);
+    }
+    return jobs.Request(method, params, session.cancelled);
   }
 
   void Respond(Session& session, const Json& reply) {
@@ -342,7 +342,7 @@ void AgentRuntime::DisconnectPeer(const std::string& peer) {
   }
 }
 Json AgentRuntime::Capabilities() const {
-  return {{"agent_mux", true}, {"diag", impl_->config.allow_diag}, {"exec", false},
+  return {{"agent_mux", true}, {"diag", impl_->config.allow_diag}, {"exec", impl_->config.allow_exec},
           {"fs", true}, {"vpn_health", true}, {"tunnel", impl_->config.allow_tunnel}, {"browser", false}};
 }
 void AgentRuntime::OnReceiveMuxData(const std::string& peer, const char* data, size_t size) noexcept {
