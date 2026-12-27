@@ -17,6 +17,7 @@ function main(plat, arch, configfile)
         mode = "release",
         CROSSDESK_BUILD_DESKTOP = false,
         CROSSDESK_BUILD_CLI = true,
+        CROSSDESK_BUILD_AGENT = true,
         USE_CUDA = false,
         policies = "package.librarydeps.strict_compatibility"
     }

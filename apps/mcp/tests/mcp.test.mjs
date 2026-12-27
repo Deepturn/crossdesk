@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
@@ -377,20 +379,29 @@ test("compact capture wakes video via screenshot only and keeps the original obs
 });
 
 test("zero-frame saved and panel connections pass video and routing through native startup and recovery",
-  { skip: process.platform === "win32", timeout: 12000 }, async (t) => {
+  { timeout: 12000 }, async (t) => {
     const store = await storeFor(t, [{ ...legacy, tags: ["lab"], permissions: { workspace_diag: true } }]);
     store.password = async () => "";
     // A local stdio peer deliberately never produces frames. Echo the actual CLI
     // route flags separately from the session profile to catch dropped arguments.
-    const binary = store.directory + "/fixture-agent.cjs";
-    await writeFile(binary, `#!/usr/bin/env node
+    const binary = join(store.directory, "fixture-agent.cjs");
+    // Windows cannot execute a shebang. Route only this fixture through Node
+    // for both execFile (doctor) and spawn (agent), preserving argv and pipes.
+    const spawn = ChildProcess.prototype.spawn;
+    t.mock.method(ChildProcess.prototype, "spawn", function (options) {
+      if (options.file === binary)
+        options = { ...options, file: process.execPath, args: [process.execPath, ...options.args] };
+      return spawn.call(this, options);
+    });
+    await writeFile(binary, `
 const hello = { protocol: "crossdesk-automation/1", terminal_protocol: "ansi/1",
   video_transport: "loopback-websocket/1", video_protocols: ["h264-annexb/1", "nv12/1"],
   video_decoders: ["auto", "software"] };
 if (process.argv[2] === "doctor") {
   console.log(JSON.stringify(Object.fromEntries(Object.entries(hello).map(([k,v]) => ["automation_" + k, v]))));
 } else {
-  require("node:fs").createReadStream(null, { fd: 3 }).resume();
+  const { Socket } = require("node:net");
+  new Socket({ fd: 3, readable: true, writable: false }).resume();
   const flag = name => process.argv[process.argv.indexOf(name) + 1];
   const status = { state: "ready", control_ready: true, video_ready: false, frame_age_ms: null,
     active_route: "relay", flags: [flag("--route-policy"), flag("--lan-hint")],
@@ -406,7 +417,7 @@ if (process.argv[2] === "doctor") {
     console.log(JSON.stringify({ id, ok: true, result: method === "hello" ? hello : status }));
   });
 }
-`, { mode: 0o700 });
+`);
     const lan_hint = "host.test:52888";
     const sessions = new Sessions(store, "off", binary, undefined, "auto", { lan_hint });
     t.after(() => sessions.close());

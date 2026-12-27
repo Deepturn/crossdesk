@@ -133,13 +133,26 @@ jobs:
         with:
           path: ${{ env.XMAKE_PKG_INSTALLDIR }}
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
-      - name: Build
-        run: xmake build crossdesk-cli
-      - name: Sign macOS CLI
+      - name: Build CLI, agent and native tests
+        run: xmake build crossdesk-cli crossdesk-agent crossdesk_wire_test crossdesk_agent_mux_test crossdesk_agent_runtime_test
+      - name: Sign macOS CLI and agent
         if: runner.os == 'macOS'
-        run: codesign --force --sign - build/macosx/${{ matrix.arch }}/release/crossdesk-cli
+        run: codesign --force --sign - build/macosx/${{ matrix.arch }}/release/crossdesk-cli build/macosx/${{ matrix.arch }}/release/crossdesk-agent
+      - name: Test wire protocol
+        run: xmake run crossdesk_wire_test
+      - name: Test agent mux
+        run: xmake run crossdesk_agent_mux_test
+      - name: Test agent runtime
+        run: xmake run crossdesk_agent_runtime_test
+      - name: Check agent startup
+        run: xmake run crossdesk-agent --help
       - name: Report native environment
         run: xmake run crossdesk-cli doctor --json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-agent-${{ matrix.target }}
+          path: build/${{ matrix.plat }}/${{ matrix.arch }}/release/crossdesk-agent*
+          if-no-files-found: error
       - name: Package native program and npm entry
         run: npm --prefix apps/cli run pack:npm
       - uses: actions/upload-artifact@v6
@@ -151,7 +164,7 @@ jobs:
         shell: bash
         run: |
           npm --prefix apps/mcp ci
-          npm --prefix apps/mcp run build
+          npm --prefix apps/mcp run check && npm --prefix apps/mcp run build && npm --prefix apps/mcp test
       - name: Package MCP with native CLI
         shell: bash
         run: |
