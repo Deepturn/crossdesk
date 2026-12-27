@@ -5,6 +5,9 @@
 #include <app_version.h>
 #include <remote_action.h>
 #include <stream_names.h>
+#ifdef CROSSDESK_AGENT_RUNTIME
+#include <agent_runtime.h>
+#endif
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -139,6 +142,17 @@ void PeerEventHandler::OnReceiveDataBuffer(
       runtime->HandleDeviceTrustMessage(remote_id, handler, data, size)) return;
   const auto viewer = runtime->FindRemoteSession(remote_id);
   if (viewer && viewer->peer_events_.get() != handler) return;
+#ifdef CROSSDESK_AGENT_RUNTIME
+  if (source_id == kAgentMuxStream) {
+    // Only the registered ID host may serve diagnostics. Never route them to
+    // the SYSTEM host, IPC frontend, outgoing viewer or the UI task queue.
+    if (!viewer && !handler->IsDirect() && !runtime->unattended_host_ &&
+        !runtime->managed_host_frontend_ && runtime->ControllerEvents(remote_id).get() == handler &&
+        runtime->IsAuthorizedController(remote_id))
+      runtime->agent_runtime_->OnReceiveMuxData(remote_id, data, size);
+    return;
+  }
+#endif
   if (!viewer) {
     const bool trusted = runtime->TrustedControllerAllowed(remote_id);
 #ifdef _WIN32

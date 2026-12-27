@@ -707,6 +707,8 @@ function setup_targets()
 
     target("gui")
         set_kind("object")
+        add_deps("crossdesk_agent_runtime")
+        add_defines("CROSSDESK_AGENT_RUNTIME=1", {public = true})
         add_rules("crossdesk.about_resources")
         set_languages("c++20")
         -- spdlog 1.14 bundles fmt 10, whose consteval parser is rejected by

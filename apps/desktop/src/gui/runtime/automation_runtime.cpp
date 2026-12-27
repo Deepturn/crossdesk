@@ -1,5 +1,8 @@
 #include "runtime/gui_runtime.h"
 #include <stream_names.h>
+#ifdef CROSSDESK_AGENT_RUNTIME
+#include <agent_runtime.h>
+#endif
 #include "screen_lock.h"
 
 namespace crossdesk {
@@ -23,6 +26,10 @@ void GuiRuntime::HandleAutomation(const std::string& remote_id,
     const auto method = request.value("method", std::string{});
     if (method == "capabilities") {
       json capabilities{{"input_ack", true}, {"clipboard", true}, {"files", true}};
+#ifdef CROSSDESK_AGENT_RUNTIME
+      if (!source->IsDirect() && !unattended_host_ && !managed_host_frontend_)
+        capabilities.update(agent_runtime_->Capabilities());
+#endif
 #if defined(_WIN32) || defined(__APPLE__) || (defined(__linux__) && !defined(__OHOS__))
       capabilities["system"] = true;
       capabilities["desktop"] = true;

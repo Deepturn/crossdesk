@@ -28,8 +28,18 @@ option("CROSSDESK_BUILD_CLI")
     set_description("Build the terminal controller")
 option_end()
 
+option("CROSSDESK_BUILD_AGENT")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build the headless diagnostic peer")
+option_end()
+
 local build_desktop = desktop_platform and not is_config("CROSSDESK_BUILD_DESKTOP", false)
 local build_cli = has_config("CROSSDESK_BUILD_CLI")
+local build_agent = has_config("CROSSDESK_BUILD_AGENT")
+if build_agent and not desktop_platform then
+    raise("CrossDesk agent supports Windows, macOS and Linux")
+end
 if build_cli and not desktop_platform then
     raise("CrossDesk CLI supports Windows, macOS and Linux")
 end
@@ -118,13 +128,71 @@ if build_desktop then
     setup_targets()
 end
 
-if build_cli then
-    -- Desktop setup already includes MiniRTC and the shared OpenSSL recipe.
+-- Include MiniRTC only once, including combined CLI/agent builds.
+if (build_cli or build_agent) and not build_desktop then
+    add_requireconfs("**.openssl", "**.openssl3",
+        {version = "3.3.2", system = false, override = true})
+    includes(path.join(source_dir, "deps/thirdparty/openssl"))
+    includes(path.join(source_dir, "deps/submodules/minirtc"))
+end
+
+if build_desktop or build_agent then
     if not build_desktop then
-        add_requireconfs("**.openssl", "**.openssl3",
-            {version = "3.3.2", system = false, override = true})
-        includes(path.join(source_dir, "deps/thirdparty/openssl"))
-        includes(path.join(source_dir, "deps/submodules/minirtc"))
+        add_requires("openssl3 3.3.2", {system = false})
     end
+    local runtime_dir = path.join(source_dir, "libs/agent_runtime")
+    -- setup_platform_settings adds desktop links at project scope. Keep the
+    -- agent's own link inputs identical in standalone and combined builds.
+    rule("crossdesk.headless")
+        on_load(function (target)
+            target:set("links", nil)
+            target:set("frameworks", nil)
+            if target:is_plat("macosx") and target:name() == "crossdesk-agent" then
+                -- The static MiniRTC archive includes native codec objects.
+                target:add("frameworks", "VideoToolbox", "CoreMedia", "CoreVideo",
+                           "Security", "Foundation", "SystemConfiguration",
+                           "CoreFoundation", "CoreServices")
+            end
+        end)
+        after_load(function (target)
+            -- Static GIO advertises AppKit on every MiniRTC object dependency.
+            -- Use the explicit framework list above for the headless targets.
+            if target:is_plat("macosx") then
+                for _, dep in ipairs(target:orderdeps()) do
+                    target:extraconf_set("deps", dep:name(), "frameworks", false)
+                end
+            end
+        end)
+    rule_end()
+    target("crossdesk_agent_runtime")
+        add_rules("crossdesk.headless")
+        set_kind("static")
+        set_languages("c++17")
+        add_deps("crossdesk_wire")
+        add_packages("openssl3", "nlohmann_json")
+        add_includedirs(path.join(runtime_dir, "include"), {public = true})
+        add_headerfiles(path.join(runtime_dir, "include/(*.h)"))
+        add_files(path.join(runtime_dir, "src/*.cpp"))
+        if is_plat("windows") then
+            add_syslinks("ws2_32", "iphlpapi", {public = true})
+        elseif is_plat("linux") then
+            add_syslinks("pthread", "rt", {public = true})
+        end
+    target_end()
+    target("crossdesk_agent_runtime_test")
+        add_rules("crossdesk.headless")
+        set_kind("binary")
+        set_default(false)
+        add_deps("crossdesk_agent_runtime", "crossdesk_wire")
+        add_packages("nlohmann_json", "openssl3")
+        add_files(path.join(runtime_dir, "tests/agent_runtime_test.cpp"))
+    target_end()
+end
+
+if build_agent then
+    includes(path.join(source_dir, "apps/agent/xmake.lua"))
+end
+
+if build_cli then
     includes(path.join(source_dir, "apps/cli/xmake.lua"))
 end

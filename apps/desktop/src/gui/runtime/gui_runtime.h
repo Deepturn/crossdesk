@@ -45,6 +45,7 @@
 #endif
 
 namespace crossdesk {
+class AgentRuntime;
 
 // Shared GUI runtime. It owns subsystem controllers and cross-cutting session
 // state, but no window lifecycle, UI view, or transport callback methods.
@@ -230,6 +231,9 @@ class GuiRuntime : protected gui_detail::GuiState {
   InputOutcome ApplyRemoteInput(const std::string& remote_id, const RemoteAction& action);
   void HandleAutomation(const std::string& remote_id, const nlohmann::json& request);
   DesktopAutomation desktop_automation_;
+#ifdef CROSSDESK_AGENT_RUNTIME
+  std::unique_ptr<AgentRuntime> agent_runtime_;
+#endif
   std::mutex automation_mutex_;
   std::deque<std::function<void()>> automation_tasks_;
   bool automation_closing_ = false;

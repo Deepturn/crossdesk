@@ -14,6 +14,10 @@
 #include <vector>
 
 #include <web_clipboard_protocol.h>
+#ifdef CROSSDESK_AGENT_RUNTIME
+#include <agent_runtime.h>
+#include <stream_names.h>
+#endif
 #include "localization.h"
 #include "rd_log.h"
 #ifdef _WIN32
@@ -26,6 +30,28 @@
 #endif
 
 namespace crossdesk {
+
+#ifdef CROSSDESK_AGENT_RUNTIME
+namespace {
+AgentRuntimeConfig AgentOptions() {
+  AgentRuntimeConfig config;
+  try {
+    const auto diag = agent_detail::Environment("CROSSDESK_AGENT_ALLOW_DIAG");
+    config.allow_diag = diag == "1" || diag == "true";
+    config.audit_log_path = agent_detail::Environment("CROSSDESK_AGENT_AUDIT_LOG");
+    const auto files = agent_detail::Environment("CROSSDESK_AGENT_DIAGNOSTIC_FILES");
+    if (!files.empty()) nlohmann::json::parse(files).get_to(config.diagnostic_files);
+    const auto profile = agent_detail::Environment("CROSSDESK_AGENT_VPN_PROFILE");
+    if (!profile.empty()) config.vpn_profile = agent_detail::ParseProfile(nlohmann::json::parse(profile));
+    agent_detail::ValidateConfig(config);
+  } catch (...) {
+    LOG_WARN("Invalid agent settings, diagnostics disabled");
+    return {};
+  }
+  return config;
+}
+}  // namespace
+#endif
 
 GuiRuntime::GuiRuntime()
     : clipboard_(*this), devices_(*this), transfers_(*this), settings_(*this),
@@ -64,9 +90,30 @@ GuiRuntime::GuiRuntime()
 #endif
             return devices_.ReleaseRemoteMouseButtons(id, mask)
                        ? InputOutcome::applied : InputOutcome::failed;
-          }) {}
+          }) {
+#ifdef CROSSDESK_AGENT_RUNTIME
+  agent_runtime_ = std::make_unique<AgentRuntime>(AgentOptions(),
+      [this](const std::string& id, const std::string& bytes) {
+        if (!IsAuthorizedController(id)) return -1;
+        return SendControllerData(id, bytes.data(), bytes.size(), kAgentMuxStream);
+      },
+      [this](const std::string& id) {
+        return WithController(id, [](MiniRtcPeerPtr* peer, const std::string& wire) {
+          return MiniRtcGetReliableDataQueuedBytes(peer, kAgentMuxStream, wire.data(), wire.size());
+        });
+      },
+      [this](const std::string& id) -> uint64_t {
+        std::shared_lock lock(connection_status_mutex_);
+        auto it = controller_history_.find(id);
+        return it == controller_history_.end() ? 0 : it->second.generation;
+      });
+#endif
+}
 
 GuiRuntime::~GuiRuntime() {
+#ifdef CROSSDESK_AGENT_RUNTIME
+  agent_runtime_->Stop();
+#endif
   {
     std::lock_guard lock(automation_mutex_);
     automation_closing_ = true;
@@ -439,6 +486,9 @@ int GuiRuntime::CreateConnectionPeer() {
     // starts. Register them before Init can deliver the first join.
     devices_.EnsureCaptureReady();
     RegisterStreams(peer_, std::max<size_t>(1, devices_.display_info_list().size()));
+#ifdef CROSSDESK_AGENT_RUNTIME
+    if (!unattended_host_) MiniRtcAddDataStream(peer_, kAgentMuxStream, true);
+#endif
     MiniRtcAddDataStream(peer_, web_clipboard::kStream, true);
     const auto announcement_cache = path_manager_->GetCachePath() / "announcement_catalog";
     const auto utf8 = announcement_cache.u8string();
