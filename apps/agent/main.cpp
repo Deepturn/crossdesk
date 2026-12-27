@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -51,7 +52,7 @@ namespace fs = std::filesystem;
 volatile std::sig_atomic_t interrupted = 0;
 void Interrupt(int) { interrupted = 1; }
 
-constexpr char kHelp[] = R"(crossdesk-agent 0.2.0 | read-only diagnostic peer
+constexpr char kHelp[] = R"(crossdesk-agent 0.2.0 | diagnostics and static TCP forwarding
 Usage: crossdesk-agent --server HOST --password-file PATH [options]
   --config JSON_FILE       JSON object with snake_case option names
   --server HOST            Self-hosted WSS signaling endpoint
@@ -62,11 +63,14 @@ Usage: crossdesk-agent --server HOST --password-file PATH [options]
   --turn-mode auto|udp|tcp TURN policy (default auto)
   --state-dir PATH         Private identity directory (default .crossdesk-agent)
   --allow-diag             Enable fixed read-only diagnostics and published logs
+  --allow-tunnel           Enable TCP forwarding (off by default, requires --allowlist)
+  --allowlist CSV          host:port,IPv4/prefix:port,*.domain:port (port may be *)
+  --virtual-hosts CSV      Local host=ip mappings, applied after allowlist matching
+                           JSON config accepts an allowlist array and virtual_hosts object
   --audit-log PATH         JSONL audit path (default STATE_DIR/audit.jsonl)
   --vpn-profile JSON       Local fixed VPN health checks
   --help                   Show this help
-Unavailable: --allow-exec, --allow-tunnel, --allowlist, --virtual-hosts,
-             --allow-browser, --cdp-port. Requests for these modes fail closed.
+Unavailable: --allow-exec, --allow-browser, --cdp-port.
 )";
 
 void Require(bool ok, const char* reason) {
@@ -99,10 +103,9 @@ Options ParseOptions(int argc, char** argv) {
     Require(name.rfind("--", 0) == 0, "Expected a long option");
     name.erase(0, 2);
     std::replace(name.begin(), name.end(), '-', '_');
-    if (name == "allow_diag") { overrides[name] = true; continue; }
-    if (name == "allow_exec" || name == "allow_tunnel" || name == "allow_browser" ||
-        name == "allowlist" || name == "virtual_hosts" || name == "cdp_port")
-      throw std::runtime_error("This peer supports read-only diagnostics only");
+    if (name == "allow_diag" || name == "allow_tunnel") { overrides[name] = true; continue; }
+    if (name == "allow_exec" || name == "allow_browser" || name == "cdp_port")
+      throw std::runtime_error("Execution and browser access are unavailable");
     Require(++i < argc, "Missing option value");
     std::string value = argv[i];
     if (name == "config") {
@@ -122,10 +125,16 @@ Options ParseOptions(int argc, char** argv) {
       overrides[name] = value;
     }
   }
+  if (config.contains("tunnel_allowlist")) {
+    Require(!config.contains("allowlist"), "Specify only one allowlist");
+    config["allowlist"] = config.at("tunnel_allowlist");
+    config.erase("tunnel_allowlist");
+  }
   config.update(overrides);
   const std::set<std::string> keys{"server", "port", "password", "password_env",
       "password_file", "turn_mode", "state_dir", "allow_diag", "audit_log",
-      "vpn_profile", "diagnostic_files", "allow_exec", "allow_browser", "allow_tunnel"};
+      "vpn_profile", "diagnostic_files", "allow_exec", "allow_browser", "allow_tunnel",
+      "allowlist", "virtual_hosts"};
   for (auto it = config.begin(); it != config.end(); ++it)
     Require(keys.count(it.key()) != 0, "Unknown option or configuration key");
   Options result;
@@ -162,7 +171,11 @@ Options ParseOptions(int argc, char** argv) {
   options.allow_diag = config.value("allow_diag", false);
   options.allow_exec = config.value("allow_exec", false);
   options.allow_browser = config.value("allow_browser", false);
+  Require(!config.contains("allow_tunnel") || config.at("allow_tunnel").is_boolean(),
+          "Expected boolean allow_tunnel");
   options.allow_tunnel = config.value("allow_tunnel", false);
+  agent_detail::ParseTunnelOptions(options, config.value("allowlist", Json::array()),
+                                   config.value("virtual_hosts", Json::object()));
   if (config.contains("diagnostic_files")) config.at("diagnostic_files").get_to(options.diagnostic_files);
   const auto audit = (result.dir / "audit.jsonl").u8string();
   options.audit_log_path = config.value("audit_log", std::string(audit.begin(), audit.end()));
@@ -371,6 +384,11 @@ class Peer {
                    if (!Authorized(id)) return -1;
                    return MiniRtcGetReliableDataQueuedBytes(peer_, kAgentMuxStream,
                                                             id.data(), id.size());
+                 },
+                 [this](const std::string& id) -> uint64_t {
+                   std::lock_guard lock(mutex_);
+                   auto it = controllers_.find(id);
+                   return ready_ && !stopping_ && !failed_ && it != controllers_.end() ? it->second : 0;
                  }) {
     params_.signal_server_port = options.port;
     std::memcpy(params_.signal_server_ip, options.server.c_str(), options.server.size() + 1);
@@ -483,6 +501,10 @@ class Peer {
       std::lock_guard lock(self.mutex_);
       if (self.stopping_) return;
       self.connected_ = status == MiniRtcSignalConnected;
+      // A signaling interruption invalidates queued work even if an existing
+      // authenticated RTC connection survives without a second Connected event.
+      if (!self.connected_)
+        for (auto& entry : self.controllers_) entry.second = ++self.generation_;
       self.ready_ = self.initialize_ = false;
       if (self.connected_) {
         if (!id || !DeviceId(self.identity_.Id()) ||
@@ -516,7 +538,7 @@ class Peer {
         if (self.stopping_) return;
         if (status == MiniRtcConnectionConnected) {
           if (!self.ready_) return;
-          self.controllers_.insert(id);
+          self.controllers_.try_emplace(id, ++self.generation_);
         } else {
           self.controllers_.erase(id);
         }
@@ -564,7 +586,8 @@ class Peer {
   MiniRtcParams params_{};
   MiniRtcPeerPtr* peer_ = nullptr;
   std::mutex mutex_, send_mutex_;
-  std::set<std::string> controllers_;
+  std::map<std::string, uint64_t> controllers_;
+  uint64_t generation_ = 0;
   bool ready_ = false, stopping_ = false, printed_ = false, connected_ = false, initialize_ = false;
   std::chrono::steady_clock::time_point deadline_{};
   std::atomic<bool> failed_{false};

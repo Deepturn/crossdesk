@@ -39,11 +39,8 @@ Json Parse(const std::string& input) {
   });
 }
 
-struct Session {
-  Session(std::string id, uint64_t generation) : peer(std::move(id)), epoch(generation) {}
-  const std::string peer;
-  const uint64_t epoch;
-  std::atomic<bool> cancelled{false};
+struct Session : agent_detail::TunnelPeer, std::enable_shared_from_this<Session> {
+  using TunnelPeer::TunnelPeer;
   // The scheduler leases a session to just one worker at a time. Replies,
   // including all fragments, are therefore ordered on each reliable stream.
   std::deque<Frame> inbox;
@@ -55,6 +52,9 @@ struct Session {
 };
 }  // namespace
 
+agent_detail::TunnelPeer::TunnelPeer(std::string id, uint64_t generation)
+    : peer(std::move(id)), epoch(generation) {}
+
 struct AgentRuntime::Impl {
   const AgentRuntimeConfig config;
   const SendMuxFrameFn send;
@@ -62,7 +62,8 @@ struct AgentRuntime::Impl {
   const SessionEpochFn epoch;
   std::unique_ptr<agent_detail::DiagnosticJobs> jobs;
   std::mutex audit_mutex;
-  std::deque<Json> recent;
+  std::deque<std::pair<std::string, Json>> recent;
+  std::unique_ptr<agent_detail::TunnelEgress> tunnels;
   std::mutex mutex;
   // A worker waiting for send credit must not consume a notification intended
   // for an idle worker serving a different controller.
@@ -82,6 +83,9 @@ struct AgentRuntime::Impl {
     if (!send || !queued) throw std::invalid_argument("Missing agent transport");
     try {
       if (config.allow_diag) jobs = std::make_unique<agent_detail::DiagnosticJobs>();
+      if (config.allow_tunnel)
+        tunnels = std::make_unique<agent_detail::TunnelEgress>(config, send, queued, epoch,
+            [this](const std::string& peer, Json row) { Audit(peer, std::move(row)); });
       const int count = config.allow_diag ? 4 : 1;
       for (int i = 0; i < count; ++i) workers.emplace_back([this] { Run(); });
     } catch (...) {
@@ -102,6 +106,7 @@ struct AgentRuntime::Impl {
       wake.notify_all();
       retry.notify_all();
       for (auto& worker : workers) worker.join();
+      tunnels.reset();
     });
   }
 
@@ -131,17 +136,23 @@ struct AgentRuntime::Impl {
           return !entry.second->busy && Clock::now() - entry.second->touched > 30s;
         });
         if (expired == peers.end()) return;
-        peers.erase(expired);
+        auto old = expired->second;
+        Remove(old);
       }
       it = peers.emplace(peer, std::make_shared<Session>(peer, generation)).first;
     }
     const auto session = it->second;
+    session->touched = Clock::now();
+    // TCP credit and shutdown must progress even while a diagnostic RPC waits.
+    if (tunnels && frame.type >= FrameType::Open && frame.type <= FrameType::Rst) {
+      tunnels->Submit(session, std::move(frame));
+      return;
+    }
     size_t size = frame.payload.size() + mux::kHeaderSize;
     if (bytes + size > kMaxQueued || session->inbox.size() >= 128) {
       Remove(session);  // Never join fragments across a dropped frame.
       return;
     }
-    session->touched = Clock::now();
     session->inbox.emplace_back(std::move(frame));
     bytes += size;
     if (!session->busy) {
@@ -200,17 +211,18 @@ struct AgentRuntime::Impl {
     return false;
   }
 
-  void Audit(const Session& session, const std::string& action, const char* outcome,
-             uint32_t stream = 0) {
+  void Audit(const std::string& peer, Json row) {
     // Never log command text, paths, passwords, RPC payloads or response data.
-    Json row{{"time", std::time(nullptr)}, {"peer_id", session.peer.substr(0, session.peer.find('@'))},
-             {"action", action}, {"stream_id", stream}, {"outcome", outcome}};
+    row["time"] = std::time(nullptr);
+    row["peer_id"] = peer.substr(0, peer.find('@'));
     std::lock_guard lock(audit_mutex);
-    recent.push_back(row);
-    if (recent.size() > 128) recent.pop_front();
     if (!config.audit_log_path.empty()) {
       std::ofstream output(agent_detail::Utf8Path(config.audit_log_path), std::ios::app);
       if (!(output << Dump(row) << '\n' << std::flush)) throw Error{"AUDIT_UNAVAILABLE"};
+    }
+    if (row["action"] == "open" || row["action"] == "reject" || row["action"] == "close") {
+      recent.emplace_back(peer, std::move(row));
+      if (recent.size() > 128) recent.pop_front();
     }
   }
 
@@ -221,14 +233,15 @@ struct AgentRuntime::Impl {
     if (method == "fs" && (params.value("operation", "") == "patch" ||
                            params.value("operation", "") == "rollback"))
       throw Error{"EXEC_DISABLED"};
-    if (!config.allow_diag) throw Error{"DIAG_DISABLED"};
-    if (method == "tunnel_list") {
+    if (method == "tunnel_list" && (tunnels || config.allow_diag)) {
+      Json streams = tunnels ? tunnels->List(session.shared_from_this()) : Json::array();
       Json entries = Json::array();
       std::lock_guard lock(audit_mutex);
-      for (const auto& row : recent)
-        if (row["peer_id"] == session.peer && row["action"] == "open") entries.push_back(row);
-      return {{"streams", Json::array()}, {"audit", std::move(entries)}};
+      for (const auto& [peer, row] : recent)
+        if (peer == session.peer) entries.push_back(row);
+      return {{"streams", std::move(streams)}, {"audit", std::move(entries)}};
     }
+    if (!config.allow_diag) throw Error{"DIAG_DISABLED"};
     if (method == "fs") return agent_detail::DiagnosticFiles(config, params, session.cancelled);
     if (method == "vpn_health") return agent_detail::VpnHealth(config.vpn_profile, params);
     return jobs->Request(session.peer, method, params);
@@ -271,7 +284,7 @@ struct AgentRuntime::Impl {
       error = "INTERNAL_ERROR";
     }
     try {
-      Audit(session, action, error ? error : "OK");
+      Audit(session.peer, {{"action", action}, {"outcome", error ? error : "OK"}, {"stream_id", 0}});
     } catch (const Error& e) {
       error = e.code;
     }
@@ -289,7 +302,8 @@ struct AgentRuntime::Impl {
     } else if (frame.type == FrameType::Open) {
       const char* error = "TUNNEL_DISABLED";
       try {
-        Audit(session, "open", error, frame.stream_id);
+        Audit(session.peer, {{"action", "reject"}, {"outcome", error}, {"stream_id", frame.stream_id},
+                             {"bytes_tx", 0}, {"bytes_rx", 0}, {"duration_ms", 0}});
       } catch (const Error& e) {
         error = e.code;
       }
@@ -333,7 +347,7 @@ void AgentRuntime::DisconnectPeer(const std::string& peer) {
 }
 Json AgentRuntime::Capabilities() const {
   return {{"agent_mux", true}, {"diag", impl_->config.allow_diag}, {"exec", false},
-          {"fs", true}, {"vpn_health", true}, {"tunnel", false}, {"browser", false}};
+          {"fs", true}, {"vpn_health", true}, {"tunnel", impl_->config.allow_tunnel}, {"browser", false}};
 }
 void AgentRuntime::OnReceiveMuxData(const std::string& peer, const char* data, size_t size) noexcept {
   if (!data || peer.empty() || peer.size() > 256 || size > mux::kHeaderSize + mux::kMaxPayload) return;

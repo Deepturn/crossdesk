@@ -1,6 +1,8 @@
 #include "agent_runtime.h"
 #include "agent_mux.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -8,9 +10,12 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <random>
+#include <set>
 #include <stdexcept>
 #include <thread>
 #include <nlohmann/json.hpp>
+#include <openssl/evp.h>
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -45,6 +50,9 @@ struct Scratch {
 
 struct Transport {
   std::atomic<int> backlog{0}, attempts{0}, reject{0};
+  std::atomic<int> data_retries{0};
+  std::atomic<bool> retry_data{false};
+  size_t data_frames = 0;
   std::atomic<uint64_t> epoch{1};
   std::atomic<bool> failed{false};
   std::mutex mutex;
@@ -61,14 +69,20 @@ struct Transport {
                   std::lock_guard lock(mutex);
                   ++attempts;
                   if (!rejected.empty() && rejected != data) failed = true;
+                  Frame frame;
+                  if (!Decode(data, frame) || frame.payload.size() > kMaxPayload) failed = true;
+                  if (frame.type == FrameType::Data && rejected.empty() && retry_data &&
+                      data_frames++ % 37 == 0) {
+                    ++data_retries;
+                    rejected = data;
+                    return -2;
+                  }
                   if (reject > 0) {
                     --reject;
                     rejected = data;
                     return -2;
                   }
                   rejected.clear();
-                  Frame frame;
-                  if (!Decode(data, frame) || frame.payload.size() > kMaxPayload) failed = true;
                   output.emplace_back(id, std::move(frame));
                   ready.notify_all();
                   return 0;
@@ -83,9 +97,14 @@ struct Transport {
     raw.assign(raw.size(), 'x');
   }
 
-  Frame Next(const std::string& peer = "alice") {
+  void Credit(uint32_t stream, uint32_t delta) {
+    auto raw = Encode(EncodeWindowUpdate(stream, delta));
+    runtime.OnReceiveMuxData("alice", raw.data(), raw.size());
+  }
+
+  Frame Next(const std::string& peer = "alice", std::chrono::seconds timeout = 3s) {
     std::unique_lock lock(mutex);
-    Check(ready.wait_for(lock, 3s, [&] { return !output.empty(); }), "response timeout");
+    Check(ready.wait_for(lock, timeout, [&] { return !output.empty(); }), "response timeout");
     auto reply = std::move(output.front());
     output.pop_front();
     Check(!failed && reply.first == peer, "bad transport or crossed peer");
@@ -245,6 +264,326 @@ void TestLocalProbe() {
 #endif
 }
 
+void TestAllowlist() {
+  AgentRuntimeConfig config;
+  config.allow_tunnel = true;
+  auto invalid = [&] {
+    try { agent_detail::ValidateConfig(config); } catch (const std::invalid_argument&) { return; }
+    Check(false, "unsafe config accepted");
+  };
+  invalid();
+  for (const char* rule : {"*:*", "*:443", "0.0.0.0/0:*", "0.1.2.3:80", "127.0.0.0/8:1",
+                           "127.0.0.1:443", "[::1]:80", "[::]:80", "[::ffff:127.0.0.1]:80",
+                           "169.254.0.0/16:*", "169.254.169.254:80", "224.1.2.3:*",
+                           "[ff02::1]:80", "[fe80::1]:80", "host:0", "host:65536", "host:443x",
+                           "10.0.0.0/33:443", "*example.org:*", "*.example..org:*"}) {
+    config.tunnel_allowlist = {rule};
+    invalid();
+  }
+  agent_detail::ParseTunnelOptions(config,
+      "DB:443, 10.42.9.0/24:80,*.corp.example:8443,anyport:*,[2001:db8::1]:22", "db=192.0.2.1");
+  agent_detail::ValidateConfig(config);
+  const agent_detail::TunnelPolicy policy(config);
+  Check(policy.Target("db", 443) == "192.0.2.1" && policy.Target("db", 80).empty() &&
+        policy.Target("192.0.2.1", 443).empty(), "allowlist before virtual host");
+  Check(policy.Target("10.42.9.255", 80) == "10.42.9.255" && policy.Target("10.42.10.0", 80).empty() &&
+        policy.Target("10.42.9.8", 81).empty(), "CIDR prefix and port");
+  Check(policy.Target("a.B.corp.example", 8443) == "a.b.corp.example" &&
+        policy.Target("corp.example", 8443).empty() && policy.Target("badcorp.example", 8443).empty() &&
+        policy.Target("a.corp.example", 8444).empty() && policy.Target("a..corp.example", 8443).empty(),
+        "wildcard boundaries");
+  Check(policy.Target("anyport", 65535) == "anyport" && policy.Target("anyport", 0).empty() &&
+        !policy.Target("2001:db8::1", 22).empty(), "wildcard port and exact IPv6");
+  config.allow_exec = true;
+  invalid();
+  config.allow_exec = false;
+  config.allow_browser = true;
+  invalid();
+}
+
+void TestTunnelDenials(const fs::path& audit) {
+  AgentRuntimeConfig config;
+  config.allow_tunnel = true;
+  config.audit_log_path = audit.string();
+  agent_detail::ParseTunnelOptions(config, Json::array({"*.local.test:443"}),
+      {{"meta.local.test", "169.254.169.254"}, {"zero.local.test", "0.1.2.3"},
+       {"self.local.test", "127.0.0.1"}, {"mapped.local.test", "::ffff:127.0.0.1"},
+       {"v6.local.test", "::1"}, {"group.local.test", "224.0.0.1"}});
+  Transport t(config);
+  Check(t.runtime.Capabilities().at("tunnel") && !t.runtime.Capabilities().at("diag"), "tunnel only");
+  const Json overrides{{"virtual_hosts", {{"meta.local.test", "192.0.2.1"}}},
+                       {"tunnel_allowlist", {"denied.test:443"}}};
+  Check(t.Result("tunnel_list", overrides).at("streams").empty(), "unexpected active stream");
+  uint32_t id = 1;
+  auto denied = [&](Json request, const std::string& peer = "alice") {
+    t.Submit(FrameType::Open, id, request.dump(), peer);
+    auto reply = t.Next(peer);
+    Check(reply.type == FrameType::Rst && reply.stream_id == id++ &&
+          Json::parse(reply.payload).at("code") == "TARGET_NOT_ALLOWLISTED", "target not rejected");
+  };
+  for (const auto* name : {"denied.test", "meta.local.test", "self.local.test", "mapped.local.test",
+                           "v6.local.test", "group.local.test", "zero.local.test", "169.254.169.254"}) {
+    Json request = overrides;
+    request.update({{"host", name}, {"port", 443}});
+    denied(request);
+  }
+  denied({{"host", "denied.test"}, {"port", 443}}, "alice@credential");
+  denied({{"host", "meta.local.test"}, {"port", 4294967739ULL}});
+  denied({{"host", std::string("x\0.local.test", 13)}, {"port", 443}});
+  const auto rows = t.Result("tunnel_list", Json::object()).at("audit");
+  Check(rows.size() == id - 2 && rows.front().at("outcome") == "TARGET_NOT_ALLOWLISTED" &&
+        rows.front().at("action") == "reject", "denial history or peer isolation");
+  std::ifstream input(audit);
+  size_t rejects = 0;
+  for (std::string line; std::getline(input, line);) {
+    auto row = Json::parse(line);
+    Check(line.find("credential") == std::string::npos && line.find(".test") == std::string::npos,
+          "sensitive tunnel audit");
+    if (row.at("action") == "reject") {
+      Check(row.at("peer_id") == "alice" && row.at("bytes_tx") == 0 && row.at("bytes_rx") == 0 &&
+            row.at("duration_ms") >= 0 && row.at("outcome") == "TARGET_NOT_ALLOWLISTED", "reject audit");
+      ++rejects;
+    }
+  }
+  Check(rejects == id - 1, "reject audit lost");
+}
+
+struct Loopback {
+#ifdef _WIN32
+  using Socket = SOCKET;
+  static constexpr Socket invalid = INVALID_SOCKET;
+  static void Release(Socket fd) { closesocket(fd); }
+#else
+  using Socket = int;
+  static constexpr Socket invalid = -1;
+  static void Release(Socket fd) { close(fd); }
+#endif
+  Socket listener = invalid, client = invalid;
+  int port = 0;
+  std::thread worker;
+  bool clean = false;
+
+  Loopback() {
+#ifdef _WIN32
+    WSADATA startup{};
+    Check(WSAStartup(MAKEWORD(2, 2), &startup) == 0, "Winsock");
+    int size = sizeof(sockaddr_in);
+#else
+    socklen_t size = sizeof(sockaddr_in);
+#endif
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    auto* address = reinterpret_cast<sockaddr*>(&local);
+    Check(listener != invalid && bind(listener, address, size) == 0 &&
+          getsockname(listener, address, &size) == 0, "echo bind");
+    port = ntohs(local.sin_port);
+  }
+
+  ~Loopback() {
+    if (worker.joinable()) worker.join();
+    if (client != invalid) Release(client);
+    Release(listener);
+#ifdef _WIN32
+    WSACleanup();
+#endif
+  }
+
+  AgentRuntimeConfig Config() const {
+    AgentRuntimeConfig config;
+    config.allow_tunnel = config.allow_loopback_egress = true;
+    config.tunnel_allowlist = {"127.0.0.1:" + std::to_string(port)};
+    return config;
+  }
+
+  std::string Request() const {
+    return Json{{"host", "127.0.0.1"}, {"port", port}}.dump();
+  }
+
+  void Echo() {
+    client = accept(listener, nullptr, nullptr);
+    Check(client != invalid, "echo accept");
+#ifdef SO_NOSIGPIPE
+    int on = 1;
+    Check(!setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)), "echo socket");
+#endif
+    worker = std::thread([this] {
+      char data[16384];
+      for (;;) {
+        const auto n = recv(client, data, sizeof(data), 0);
+        if (n <= 0) {
+          clean = n == 0;
+          return;
+        }
+        for (int sent = 0; sent < n;) {
+#ifdef MSG_NOSIGNAL
+          constexpr int flags = MSG_NOSIGNAL;
+#else
+          constexpr int flags = 0;
+#endif
+          const auto written = send(client, data + sent, static_cast<int>(n) - sent, flags);
+          if (written <= 0) return;
+          sent += static_cast<int>(written);
+        }
+      }
+    });
+  }
+};
+
+std::array<unsigned char, 32> Digest(const std::string& bytes) {
+  std::array<unsigned char, 32> digest{};
+  unsigned int size = 0;
+  Check(EVP_Digest(bytes.data(), bytes.size(), digest.data(), &size, EVP_sha256(), nullptr) == 1 &&
+        size == digest.size(), "SHA-256 digest");
+  return digest;
+}
+
+void TestTunnelEcho(const fs::path& audit) {
+  Loopback server;
+  auto config = server.Config();
+  config.audit_log_path = audit.string();
+  Transport t(config);
+  // A bound, non-listening port may silently discard SYNs on macOS.
+  const auto start = Clock::now();
+  t.Submit(FrameType::Open, 1, server.Request());
+  auto refused = t.Next("alice", 6s);
+  const auto elapsed = Clock::now() - start;
+  const auto code = Json::parse(refused.payload).at("code");
+  Check(refused.type == FrameType::Rst && refused.stream_id == 1 &&
+        (code == "CONNECT_REFUSED" || (code == "CONNECT_TIMEOUT" && elapsed >= 4s && elapsed < 5s)),
+        "TCP refusal or connect deadline");
+  Check(listen(server.listener, 8) == 0, "echo listen");
+  t.reject = 2;
+  constexpr uint32_t id = 2;
+  t.Submit(FrameType::Open, id, server.Request());
+  auto ack = t.Next();
+  Check(ack.type == FrameType::OpenAck && ack.stream_id == id && t.reject == 0, "open retry");
+  server.Echo();
+  auto list = t.Result("tunnel_list", Json::object());
+  Check(list.at("streams").size() == 1 && list.at("streams").front().at("stream_id") == id &&
+        list.at("audit").back().at("action") == "open", "active stream");
+  Check(t.Call("tunnel_list", Json::object(), "bob").at("result").at("streams").empty(),
+        "active stream leaked");
+
+  std::mt19937 random(0x12345678);
+  std::string payload(20 * 1024 * 1024, '\0'), echo;
+  std::generate(payload.begin(), payload.end(), [&] { return static_cast<char>(random() & 255); });
+  echo.reserve(payload.size());
+  StreamCreditTracker credit;
+  size_t sent = 0;
+  auto fill = [&] {
+    while (sent < payload.size() && credit.send_window()) {
+      const auto n = (std::min<size_t>)({kMaxPayload, credit.send_window(), payload.size() - sent});
+      Check(credit.ConsumeSend(n), "client send credit");
+      t.Submit(FrameType::Data, id, payload.substr(sent, n));
+      sent += n;
+    }
+  };
+  t.retry_data = true;
+  t.backlog = 200 * 1024 + 1;
+  const int prior = t.attempts;
+  fill();
+  std::this_thread::sleep_for(30ms);
+  Check(t.attempts == prior && sent == kDefaultInitialWindow, "tunnel queue watermark");
+  t.backlog = 0;
+  bool held = true;
+  size_t updates = 0;
+  while (echo.size() < payload.size()) {
+    auto frame = t.Next();
+    Check(frame.stream_id == id, "crossed stream");
+    uint32_t delta;
+    if (DecodeWindowUpdate(frame, delta)) {
+      Check(delta >= kWindowUpdateThreshold && delta <= kDefaultInitialWindow - credit.send_window() &&
+            credit.AddSendCredit(delta), "invalid TCP consumption credit");
+      ++updates;
+      fill();
+      continue;
+    }
+    Check(frame.type == FrameType::Data && !frame.payload.empty(), "echo frame");
+    echo.append(frame.payload.begin(), frame.payload.end());
+    if (held) {
+      Check(echo.size() <= kDefaultInitialWindow, "uncredited data");
+      if (echo.size() < kDefaultInitialWindow) continue;
+      Check(sent > echo.size(), "expected additional TCP input");
+      std::this_thread::sleep_for(30ms);
+      {
+        std::lock_guard lock(t.mutex);
+        for (auto& entry : t.output) Check(entry.second.type != FrameType::Data, "zero window read");
+      }
+      t.Credit(id, kDefaultInitialWindow);
+      held = false;
+    } else if (auto amount = credit.OnRecvConsumed(frame.payload.size())) {
+      t.Credit(id, amount);
+    }
+  }
+  Check(sent == payload.size() && echo == payload && Digest(echo) == Digest(payload),
+        "20 MiB echo integrity");
+  Check(!held && updates > 100 && t.data_retries > 10, "missing flow control exercise");
+  t.reject = 2;
+  t.Submit(FrameType::Close, id, "");
+  const auto close = t.Next();
+  Check(close.type == FrameType::Close && close.stream_id == id && !t.reject, "clean close retry");
+  server.worker.join();
+  Check(server.clean, "missing TCP EOF");
+  list = t.Result("tunnel_list", Json::object());
+  const auto& row = list.at("audit").back();
+  Check(list.at("streams").empty() && row.at("action") == "close" && row.at("stream_id") == id &&
+        row.at("outcome") == "OK" && row.at("bytes_tx") == payload.size() &&
+        row.at("bytes_rx") == payload.size() && row.at("duration_ms") > 0, "tunnel close accounting");
+  std::cout << "20 MiB TCP echo: byte-for-byte and SHA-256 passed, " << t.data_retries
+            << " data retries, " << updates << " window updates, clean close\n";
+}
+
+void TestTunnelSessions() {
+  Loopback server;
+  Check(!listen(server.listener, 100), "capacity listen");
+  Transport t(server.Config());
+  t.epoch = 0;
+  t.Submit(FrameType::Open, 90, server.Request());
+  t.epoch = 1;
+  for (uint32_t i = 1; i <= 65; ++i) t.Submit(FrameType::Open, i, server.Request());
+  std::set<uint32_t> ids;
+  for (int i = 0; i < 65; ++i) {
+    auto reply = t.Next();
+    if (reply.stream_id == 65) {
+      Check(reply.type == FrameType::Rst && Json::parse(reply.payload).at("code") == "BUSY",
+            "stream cap");
+    } else {
+      Check(reply.type == FrameType::OpenAck && reply.stream_id > 0 && reply.stream_id < 65 &&
+            ids.insert(reply.stream_id).second, "invalid open or unauthorized peer");
+    }
+  }
+  Check(ids.size() == 64 && t.Result("tunnel_list", Json::object()).at("streams").size() == 64,
+        "missing streams");
+  t.Credit(5, 1);  // No outbound byte has been acknowledged.
+  auto reset = t.Next();
+  Check(reset.type == FrameType::Rst && reset.stream_id == 5 &&
+        Json::parse(reset.payload).at("code") == "MUX_PROTOCOL_ERROR", "credit overflow");
+  t.Submit(FrameType::Rst, 6, "private reason");
+  const auto list = t.Result("tunnel_list", Json::object());
+  Check(list.at("streams").size() == 62 && list.at("audit").back().at("outcome") == "PEER_RESET" &&
+        list.dump().find("private reason") == std::string::npos, "reset cleanup");
+  t.backlog = 300000;
+  t.Submit(FrameType::Open, 100, server.Request());
+  t.Submit(FrameType::Open, 1, server.Request(), "bob");
+  auto bob = t.Next("bob");
+  Check(bob.type == FrameType::OpenAck && bob.stream_id == 1, "blocked or crossed peer");
+  ++t.epoch;
+  t.backlog = 0;
+  Check(t.Result("tunnel_list", Json::object()).at("streams").empty(), "stale session");
+  t.Submit(FrameType::Open, 1, server.Request());
+  Check(t.Next().type == FrameType::OpenAck, "reopened stream ID");
+  t.runtime.DisconnectPeer("alice");
+  Check(t.Result("tunnel_list", Json::object()).at("streams").empty(), "disconnect cleanup");
+  t.backlog = 300000;
+  t.Submit(FrameType::Open, 2, server.Request());
+  std::this_thread::sleep_for(20ms);
+  const auto start = Clock::now();
+  t.runtime.Stop();
+  Check(Clock::now() - start < 1s, "tunnel shutdown under backpressure");
+}
+
 void TestFiles(const fs::path& dir) {
   const auto small = dir / "small";
   const auto big = dir / "big";
@@ -309,6 +648,10 @@ int main() {
     TestTransport();
     TestDiagnostics(tmp.dir / "audit.jsonl");
     TestLocalProbe();
+    TestAllowlist();
+    TestTunnelDenials(tmp.dir / "reject.jsonl");
+    TestTunnelEcho(tmp.dir / "echo.jsonl");
+    TestTunnelSessions();
     TestFiles(tmp.dir);
     std::cout << "agent runtime tests passed\n";
   } catch (const std::exception& error) {
