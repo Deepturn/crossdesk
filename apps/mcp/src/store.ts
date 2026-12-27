@@ -24,7 +24,37 @@ import {
   type Data,
 } from "./common.js";
 
-const deviceSchema = z.strictObject({
+const tags = z.array(z.string().min(1).max(32)).max(16);
+export const permissions = z.strictObject({
+  observe: z.boolean().default(true),
+  desktop_control: z.boolean().default(false),
+  workspace_diag: z.boolean().default(false),
+  workspace_exec: z.boolean().default(false),
+  network_tunnel: z.boolean().default(false),
+  browser_bridge: z.boolean().default(false),
+});
+export type Permissions = z.infer<typeof permissions>;
+export type PermissionScope = keyof Permissions;
+export const deviceFilter = z.strictObject({
+  tags: tags.optional(),
+  permissions: z.array(permissions.keyof()).max(6).optional(),
+});
+const profile = {
+  tags: tags.optional(),
+  permissions: permissions.optional(),
+  lan_hint: z.string().min(1).max(253).optional(),
+  route_policy: z.enum(["auto", "lan-first", "turn-tcp"]).optional(),
+  virtual_hosts: z.record(z.string(), z.string()).optional(),
+  tunnel_allowlist: z.array(z.string().min(1).max(256)).max(64).optional(),
+  vpn_profile: z.strictObject({
+    process: z.string().optional(),
+    check_route_cidr: z.string().optional(),
+    probe_host: z.string().optional(),
+    probe_port: z.int().min(1).max(65535).optional(),
+  }).optional(),
+};
+export const deviceSchema = z.strictObject({
+  ...profile,
   alias,
   device_id: z.string().regex(/^\d{9}$/),
   server: host,
@@ -39,6 +69,9 @@ const deviceSchema = z.strictObject({
   unlock_environment_variable: z.string().regex(/^[A-Z][A-Z0-9_]{0,127}$/).optional(),
 });
 export type Device = z.infer<typeof deviceSchema>;
+export function devicePermissions(d: Device): Permissions {
+  return d.permissions ?? permissions.parse({ desktop_control: d.authorization === "control" });
+}
 const configSchema = z.strictObject({
   version: z.literal(1),
   panel: panel.default("auto"),
@@ -71,16 +104,25 @@ export class DeviceStore {
       throw new Failure("CONFIG_INVALID");
     }
   }
-  async list(): Promise<Data[]> {
-    return (await this.config()).devices.map((d) => ({
-      device_alias: d.alias,
-      device_id: d.device_id,
-      server: d.server,
-      port: d.port,
-      authorization: d.authorization ?? "none",
-      credential_provider: d.credential ?? "none",
-      unlock_credential_provider: d.unlock_credential ?? "none",
-    }));
+  async list(filter: z.infer<typeof deviceFilter> = {}): Promise<Data[]> {
+    const { devices } = await this.config();
+    return devices.flatMap((d) => {
+      const grants = devicePermissions(d);
+      if (filter.tags?.some((tag) => !d.tags?.includes(tag)) ||
+          filter.permissions?.some((scope) => !grants[scope])) return [];
+      return [{
+        device_alias: d.alias,
+        device_id: d.device_id,
+        server: d.server,
+        port: d.port,
+        authorization: d.authorization ?? "none",
+        credential_provider: d.credential ?? "none",
+        unlock_credential_provider: d.unlock_credential ?? "none",
+        tags: d.tags ?? [],
+        permissions: grants,
+        route_policy: d.route_policy ?? "auto",
+      }];
+    });
   }
   async device(name: string): Promise<Device> {
     const d = (await this.config()).devices.find((d) => d.alias === name);
@@ -122,7 +164,7 @@ export class DeviceStore {
     throw new Failure(purpose === "unlock" ? "UNLOCK_CREDENTIAL_REQUIRED" : "AUTH_REQUIRED");
   }
   async save(d: Device, password?: string, unlockSecret?: string, update: "device" | "unlock" = "device") {
-    parse(deviceSchema, d);
+    d = parse(deviceSchema, d);
     if (unlockSecret !== undefined) parse(unlockPassword, unlockSecret);
     const lock = await this.lock("config");
     const restore: Array<() => Promise<unknown>> = [];
@@ -136,6 +178,13 @@ export class DeviceStore {
           previous.port !== d.port)
       )
         throw new Failure("DEVICE_ALIAS_CONFLICT");
+      // Setup and the panel edit credentials, not the device's access policy.
+      if (previous) {
+        for (const key of Object.keys(profile) as (keyof typeof profile)[]) {
+          if (d[key] === undefined && previous[key] !== undefined)
+            Object.assign(d, { [key]: previous[key] });
+        }
+      }
       if (update === "unlock") {
         if (!previous) throw new Failure("SAVE_DEVICE_REQUIRED");
         d = { ...previous };

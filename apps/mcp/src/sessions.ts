@@ -7,6 +7,8 @@ import {
   token,
   equal,
   parse,
+  resolveSemanticHotkey,
+  type singleAction,
   uiConnect,
   unlockPassword,
   type Data,
@@ -14,7 +16,9 @@ import {
   type TurnMode,
   type VideoOptions,
 } from "./common.js";
-import { DeviceStore, type Device } from "./store.js";
+import type { z } from "zod";
+import type { execCommand, execStatus, fsOp, tunnelOp, vpnHealth, browserOp } from "./compact-tools.js";
+import { DeviceStore, devicePermissions, type Device, type Permissions, type PermissionScope } from "./store.js";
 import { nativeBinary, NativeClient } from "./native.js";
 import { displayEnvironment } from "./environment.js";
 
@@ -56,6 +60,7 @@ export interface View {
 interface Session {
   id: string;
   device: Device;
+  permissions: Permissions;
   native: NativeClient;
   status: Data;
   release: () => Promise<void>;
@@ -76,6 +81,17 @@ interface Session {
   closing?: Promise<void>;
   unlock?: UnlockRequest;
   unlocks: Map<string, UnlockRequest>;
+}
+export function requirePermission(session: Pick<Session, "permissions">, scope: PermissionScope) {
+  if (!session.permissions[scope]) throw new Failure("PERMISSION_DENIED", false, false, scope);
+}
+function profile(s: Session) {
+  return { tags: s.device.tags ?? [], permissions: s.permissions };
+}
+function nativeAction(item: z.infer<typeof singleAction>, platform: string) {
+  return item.type === "semantic_hotkey"
+    ? { type: "hotkey", keys: resolveSemanticHotkey(item.action, platform) }
+    : item;
 }
 interface UnlockRequest {
   id: string;
@@ -200,7 +216,7 @@ export class Sessions {
     if (replacement) return { ...await this.status(replacement, undefined, signal), previous_session_id: id };
     const s = this.session(id!);
     if (s.recovering) return {
-      ...s.status, error: "", frame_age_ms: null,
+      ...s.status, ...profile(s), error: "", frame_age_ms: null,
       ...(view ? this.describe(view) : {}), session_id: s.id, device_alias: s.device.alias,
       state: "reconnecting", control: false, reconnect_enabled: s.recoveryEnabled,
       recovery_attempt: s.recoveryAttempt,
@@ -212,6 +228,7 @@ export class Sessions {
       ...(view ? this.describe(view) : {}),
       session_id: s.id,
       device_alias: s.device.alias,
+      ...profile(s),
       state: "connecting",
       control: false,
     };
@@ -239,6 +256,7 @@ export class Sessions {
     this.checkUnlock(s);
     return {
       ...s.status,
+      ...profile(s),
       automation: this.automation(s),
       session_id: s.id,
       device_alias: s.device.alias,
@@ -503,6 +521,10 @@ export class Sessions {
     initialControl = mode === "control",
   ): Promise<Data> {
     if (this.closing) throw new Failure("SESSION_CLOSED");
+    // A panel grant is session-local. An explicit profile can restrict it, and
+    // entering observe mode never confers desktop control on a saved device.
+    const permissions = devicePermissions({ ...d, authorization: mode === "control" ? "control" : "observe" });
+    if (mode === "control") requirePermission({ permissions }, "desktop_control");
     const established = [...this.active.values()].filter((s) => !s.connecting && !s.closing).length;
     if (established + this.connecting.size >= 8) throw new Failure("SESSION_LIMIT");
     const controller = new AbortController();
@@ -530,7 +552,7 @@ export class Sessions {
         view.connectionError = undefined;
       }
       release = await this.store.lock(
-        `device:${d.server}:${d.port}:${d.device_id}`,
+        `device:${d.server.toLowerCase()}:${d.port}:${d.device_id}`,
       );
       this.binary ??= nativeBinary(this.nativePath).catch((e) => {
         this.binary = undefined;
@@ -552,6 +574,7 @@ export class Sessions {
       const s: Session = session = {
         id: sessionId,
         device: d,
+        permissions: { ...permissions, desktop_control: mode === "control" },
         native,
         status: {},
         release,
@@ -588,7 +611,7 @@ export class Sessions {
         if (this.active.get(s.id) !== s || signal.aborted) throw new Failure("CANCELLED");
         if (s.status.state === "ready" && typeof s.status.frame_age_ms === "number" && s.status.frame_age_ms <= 2000) {
           s.connecting = false;
-          return { ...s.status, automation: this.automation(s), session_id: s.id, device_alias: s.device.alias };
+          return { ...s.status, ...profile(s), automation: this.automation(s), session_id: s.id, device_alias: s.device.alias };
         }
         if (["failed", "closed", "disconnected"].includes(s.status.state)) {
           const code = connectionErrors.get(s.status.error);
@@ -621,6 +644,7 @@ export class Sessions {
   async screenshot(p: Data, signal?: AbortSignal): Promise<Data> {
     const { session_id, ...args } = p;
     const s = this.session(session_id);
+    requirePermission(s, "observe");
     if (s.displayBatch) throw new Failure("BUSY");
     if (args.after_frame_id !== undefined && args.generation === undefined)
       throw new Failure("GENERATION_REQUIRED");
@@ -644,6 +668,7 @@ export class Sessions {
   async action(p: Data, signal?: AbortSignal): Promise<Data> {
     const { session_id, observe_after = true, wait, ...args } = p;
     const s = this.session(session_id);
+    requirePermission(s, "desktop_control");
     if (s.displayBatch) throw new Failure("BUSY");
     this.checkUnlock(s);
     if (s.unlock && this.unlockPending(s.unlock)) throw new Failure("UNLOCK_PENDING");
@@ -652,6 +677,10 @@ export class Sessions {
     if (wait?.condition === "ui" && s.status.capabilities?.desktop !== true)
       throw new Failure("UI_AUTOMATION_UNSUPPORTED");
     args.observation_id = this.nativeObservation(s, args.observation_id);
+    const platform = s.status.platform ?? "";
+    args.action = args.action.type === "sequence"
+      ? { ...args.action, actions: args.action.actions.map((item: z.infer<typeof singleAction>) => nativeAction(item, platform)) }
+      : nativeAction(args.action, platform);
     // Reject cross-session wait references before sending any input.
     const waitObservation = wait?.observation_id
       ? this.nativeObservation(s, wait.observation_id) : args.observation_id;
@@ -704,6 +733,7 @@ export class Sessions {
   async waitFor(p: Data, signal?: AbortSignal): Promise<Data> {
     const { session_id, ...args } = p;
     const s = this.session(session_id);
+    requirePermission(s, "observe");
     args.observation_id = this.nativeObservation(s, args.observation_id);
     const result = await s.native.request(
       "wait_frame", args, (args.timeout_ms ?? 5000) + 3000, signal);
@@ -712,6 +742,7 @@ export class Sessions {
   }
   async captureDisplays(p: Data, signal?: AbortSignal): Promise<Data> {
     const s = this.session(p.session_id);
+    requirePermission(s, "observe");
     if (s.displayBatch) throw new Failure("BUSY");
     const status = await this.status(s.id, undefined, signal);
     if (s.displayBatch) throw new Failure("BUSY");
@@ -757,6 +788,7 @@ export class Sessions {
       return previous.result;
     }
     const s = this.session(p.session_id);
+    requirePermission(s, "desktop_control");
     const capture = this.captures.get(p.capture_id);
     if (!capture || capture.session !== s.id || capture.native !== s.native || Date.now() - capture.created > 30000)
       throw new Failure("STALE_OBSERVATION");
@@ -816,6 +848,7 @@ export class Sessions {
   async audio(p: Data, capture: boolean, signal?: AbortSignal): Promise<Data> {
     const { session_id, ...args } = p;
     const s = this.session(session_id);
+    requirePermission(s, "observe");
     const result = await s.native.request(capture ? "audio_capture" : "audio", args,
       capture ? (args.duration_ms ?? 3000) + 5000 : 5000, signal);
     if (!capture) { s.status = result; s.audioEnabled = args.enabled; }
@@ -838,6 +871,7 @@ export class Sessions {
   async clipboard(p: Data, signal?: AbortSignal): Promise<Data> {
     const { session_id, ...args } = p;
     const s = this.session(session_id);
+    requirePermission(s, "desktop_control");
     this.checkUnlock(s);
     if (s.unlock && this.unlockPending(s.unlock)) throw new Failure("UNLOCK_PENDING");
     return s.native.request("clipboard", args, 7000, signal);
@@ -845,6 +879,8 @@ export class Sessions {
   async files(p: Data, signal?: AbortSignal): Promise<Data> {
     const { session_id, ...args } = p;
     const s = this.session(session_id);
+    // Preserve the legacy file API for pre-profile devices only.
+    if (s.device.permissions) requirePermission(s, args.operation === "list" ? "workspace_diag" : "workspace_exec");
     this.checkUnlock(s);
     if (s.unlock && this.unlockPending(s.unlock) && !["status", "cancel"].includes(args.operation))
       throw new Failure("UNLOCK_PENDING");
@@ -870,11 +906,58 @@ export class Sessions {
       throw error;
     }
   }
+  private domainSession(id: string, scope: PermissionScope) {
+    const s = this.session(id);
+    requirePermission(s, scope);
+    if (s.connecting || s.recovering || s.closing) throw new Failure("NOT_READY");
+    if (s.status.human_paused) throw new Failure("CONTROL_DENIED");
+    if (s.unlock && this.unlockPending(s.unlock)) throw new Failure("UNLOCK_PENDING");
+    return s;
+  }
+  private async bridge(s: Session, method: string, args: Data, signal?: AbortSignal): Promise<Data> {
+    try {
+      return await s.native.request(method, args, 7000, signal);
+    } catch (error) {
+      if (error instanceof Failure) {
+        if (error.code === "UNSUPPORTED_METHOD") throw new Failure("NOT_SUPPORTED_YET");
+        // The current native transport does not classify new method names yet.
+        if (["NATIVE_TIMEOUT", "SESSION_CLOSED", "CANCELLED"].includes(error.code))
+          throw new Failure(error.code, true, false, error.reason);
+      }
+      throw error;
+    }
+  }
+  async execCommand({ session_id, ...args }: z.infer<typeof execCommand>, signal?: AbortSignal) {
+    return this.bridge(this.domainSession(session_id, "workspace_exec"), "exec", args, signal);
+  }
+  async execStatus({ session_id, ...args }: z.infer<typeof execStatus>, signal?: AbortSignal) {
+    return this.bridge(this.domainSession(session_id, "workspace_exec"), "exec_status", args, signal);
+  }
+  async fsOp({ session_id, ...args }: z.infer<typeof fsOp>, signal?: AbortSignal) {
+    const read = ["list", "read_lines", "tail", "grep", "stat", "sha256"].includes(args.operation);
+    const s = this.domainSession(session_id, read ? "workspace_diag" : "workspace_exec");
+    // The legacy "files" method requires desktop control, independent of workspace grants.
+    return this.bridge(s, "fs", args, signal);
+  }
+  async tunnelOp({ session_id, ...args }: z.infer<typeof tunnelOp>, signal?: AbortSignal) {
+    const s = this.domainSession(session_id, "network_tunnel");
+    return this.bridge(s, "tunnel", {
+      ...args, virtual_hosts: s.device.virtual_hosts, tunnel_allowlist: s.device.tunnel_allowlist,
+    }, signal);
+  }
+  async vpnHealth({ session_id }: z.infer<typeof vpnHealth>, signal?: AbortSignal) {
+    const s = this.domainSession(session_id, "network_tunnel");
+    return this.bridge(s, "vpn_health", { vpn_profile: s.device.vpn_profile }, signal);
+  }
+  async browserOp({ session_id, ...args }: z.infer<typeof browserOp>, signal?: AbortSignal) {
+    return this.bridge(this.domainSession(session_id, "browser_bridge"), "browser", args, signal);
+  }
   async desktop(p: Data, signal?: AbortSignal): Promise<Data> {
     const { session_id, ...args } = p;
     const s = this.session(session_id);
     if (args.action) { Object.assign(args, args.action); delete args.action; }
     const write = !["capabilities", "windows", "tree"].includes(args.operation);
+    requirePermission(s, write ? "desktop_control" : "observe");
     if (write && s.displayBatch) throw new Failure("BUSY");
     if (write && s.unlock && this.unlockPending(s.unlock)) throw new Failure("UNLOCK_PENDING");
     if (args.snapshot_id) {
@@ -908,6 +991,7 @@ export class Sessions {
   async system(p: Data, signal?: AbortSignal): Promise<Data> {
     const { session_id, ...args } = p;
     const s = this.session(session_id);
+    requirePermission(s, args.command === "status" ? "observe" : "desktop_control");
     if (args.command !== "status" && s.unlock && this.unlockPending(s.unlock))
       throw new Failure("UNLOCK_PENDING");
     return s.native.request("system", args, 7000, signal);
@@ -919,6 +1003,10 @@ export class Sessions {
   }
   async control(id: string, enabled: boolean) {
     const s = this.session(id);
+    if (enabled) {
+      requirePermission(s, "desktop_control");
+      if (s.status.human_paused) throw new Failure("CONTROL_DENIED");
+    }
     if (!enabled) { this.cancelUnlock(s); s.desiredControl = false; }
     const result = await s.native.request("control", { enabled });
     s.desiredControl = enabled;
@@ -953,16 +1041,16 @@ export class Sessions {
   async viewerControl(v: View, operation: string) {
     if (!v.session) throw new Failure("NOT_READY");
     if (operation === "disconnect") return this.disconnect(v.session);
-    if (operation === "take_over" && !this.session(v.session).native.viewerInputSupported)
+    const s = this.session(v.session);
+    if (operation === "resume" || operation === "take_over") requirePermission(s, "desktop_control");
+    if (operation === "take_over" && !s.native.viewerInputSupported)
       throw new Failure("NATIVE_INPUT_UNSUPPORTED");
     if (operation === "pause" || operation === "take_over") {
-      const s = this.session(v.session);
       this.cancelUnlock(s);
       s.status.human_paused = true;
       s.desiredControl = false;
       s.recoveryAbort?.abort();
     }
-    const s = this.session(v.session);
     const result = await s.native.request("viewer_control", {
       operation, owner: v.id,
     });
@@ -973,6 +1061,7 @@ export class Sessions {
   async viewerInput(view: View, args: Data, signal?: AbortSignal): Promise<Data> {
     if (!view.session) throw new Failure("NOT_READY");
     const s = this.session(view.session);
+    requirePermission(s, "desktop_control");
     if (s.displayBatch) throw new Failure("BUSY");
     return s.native.request("viewer_input", { ...args, owner: view.id }, 5000, signal);
   }
@@ -1015,6 +1104,7 @@ export class Sessions {
   }
   async requestUnlock(p: Data, signal?: AbortSignal): Promise<Data> {
     const s = this.session(p.session_id);
+    requirePermission(s, "desktop_control");
     if (s.displayBatch) throw new Failure("BUSY");
     if (!s.native.unlockSupported) throw new Failure("NATIVE_UNLOCK_UNSUPPORTED");
     const previous = s.unlocks.get(p.operation_id);
@@ -1151,11 +1241,13 @@ export class Sessions {
     if (v.panel !== "terminal" || !v.session)
       throw new Failure("NOT_READY");
     const s = this.session(v.session);
+    requirePermission(s, "observe");
     return s.native.request("terminal_frame", args, 5000, signal);
   }
   async openVideo(v: View, origin: string): Promise<Data> {
     if (!v.session || this.views.get(v.id) !== v) throw new Failure("NOT_READY");
     const s = this.session(v.session);
+    requirePermission(s, "observe");
     if (this.closing || s.connecting || ["closed", "failed"].includes(s.status.state))
       throw new Failure("NOT_READY");
     const generation = v.generation, session = v.session;
@@ -1179,6 +1271,7 @@ export class Sessions {
     if (v.panel !== "apps" || !v.session || this.views.get(v.id) !== v)
       throw new Failure("NOT_READY");
     const s = this.session(v.session);
+    requirePermission(s, "observe");
     if (this.closing || s.connecting || s.displayBatch || s.status.state !== "ready")
       throw new Failure("NOT_READY");
     if (args.after_frame_id !== undefined && args.generation === undefined)

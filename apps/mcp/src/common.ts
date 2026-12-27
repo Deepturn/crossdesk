@@ -45,6 +45,9 @@ export const alias = z
   .min(1)
   .max(80)
   .regex(/^[\p{L}\p{N} _.-]+$/u);
+export const toolsetMode = z.enum(["compact", "full"]);
+export type ToolsetMode = z.infer<typeof toolsetMode>;
+export const videoMode = z.enum(["live", "paused", "ai_throttle"]);
 export const mode = z.enum(["observe", "control"]);
 export const unlockPassword = z.string().min(1).max(256)
   .refine((value) => Buffer.byteLength(value) <= 256 && !/[\0\r\n\t]/.test(value));
@@ -72,7 +75,7 @@ const button = z.enum(["left", "right", "middle"]).optional();
 const unique = (keys: string[]) => new Set(keys).size === keys.length;
 const modifiers = z.array(z.enum(["CTRL", "ALT", "SHIFT", "META"])).max(4).refine(unique)
   .describe("Modifiers held during this action and released afterwards, including on cancellation.").optional();
-const key = z.enum([
+export const VALID_KEYS = new Set<string>([
   ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".split(""),
   "BACKSPACE", "TAB", "ENTER", "SHIFT", "CTRL", "ALT", "PAUSE", "CAPS_LOCK",
   "ESC", "SPACE", "PAGE_UP", "PAGE_DOWN", "END", "HOME", "LEFT", "UP", "RIGHT", "DOWN",
@@ -86,7 +89,19 @@ const key = z.enum([
   "MEDIA_STOP", "MEDIA_PLAY_PAUSE",
   "SEMICOLON", "EQUAL", "COMMA", "MINUS", "PERIOD", "SLASH", "BACKQUOTE", "BRACKET_LEFT", "BACKSLASH", "BRACKET_RIGHT", "QUOTE",
 ]);
+const key = z.string().min(1).max(32).refine((k) => VALID_KEYS.has(k), "Invalid key name")
+  .describe("Key name: A-Z, 0-9, F1-F24, ENTER, TAB, ESC, SPACE, BACKSPACE, DELETE, UP/DOWN/LEFT/RIGHT, HOME, END, PAGE_UP/DOWN, CTRL/ALT/SHIFT/META, NUMPAD0-9, etc.");
+const semanticKeys = {
+  copy: "C", paste: "V", cut: "X", select_all: "A", undo: "Z", redo: "Y",
+  find: "F", save: "S", close_tab: "W", new_tab: "T",
+} as const;
+const semantic = z.enum(Object.keys(semanticKeys) as (keyof typeof semanticKeys)[]);
+export function resolveSemanticHotkey(action: keyof typeof semanticKeys, platform: string): string[] {
+  const mac = ["macos", "darwin"].includes(platform.toLowerCase());
+  return [mac ? "META" : "CTRL", semanticKeys[action]];
+}
 export const singleAction = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("semantic_hotkey"), action: semantic }),
   point.extend({ type: z.literal("move"), modifiers }),
   point.extend({ type: z.literal("mouse_down"), button }),
   point.extend({ type: z.literal("mouse_up"), button }),

@@ -1,0 +1,327 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
+import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
+import { RESOURCE_MIME_TYPE } from "@modelcontextprotocol/ext-apps/server";
+import { action, Failure, resolveSemanticHotkey, VALID_KEYS } from "../dist/common.js";
+import { browserHost, browserNextStep } from "../dist/browser-host.js";
+import { createServer } from "../dist/server.js";
+import { Sessions } from "../dist/sessions.js";
+import { DeviceStore, deviceSchema, devicePermissions, permissions } from "../dist/store.js";
+
+const names = (prefix, words) => words.trim().split(/\s+/).map((name) => prefix + name);
+const original = names("crossdesk_", `
+  open open_browser list_devices connect get_session desktop desktop_action wait_ui audio audio_capture
+  list_sessions set_recovery capture_displays drag_across video_settings screenshot action unlock wait
+  set_control clipboard_get files_list files_transfer files_status files_cancel system_status release_inputs
+  system_command clipboard_set select_display disconnect`);
+const domains = names("crossdesk_", "exec exec_status fs tunnel vpn_health browser");
+const compact = names("remote_", "connect disconnect status observe act exec fs tunnel browser handoff");
+const identity = { name: "test", version: "1" };
+const legacy = { alias: "old", server: "example.test", port: 9099, device_id: "123456789", authorization: "control" };
+
+async function storeFor(t, devices = []) {
+  const root = await mkdtemp(fileURLToPath(new URL("../dist/test-", import.meta.url)));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new DeviceStore(root);
+  await store.initialize();
+  await writeFile(store.file, JSON.stringify({ version: 1, devices }));
+  return store;
+}
+
+async function setup(t, mode, { apps = false, sessions, browser = {} } = {}) {
+  sessions ??= new Sessions(await storeFor(t), apps ? "apps" : "off");
+  const server = createServer(sessions, browser, {}, mode);
+  const [c, s] = InMemoryTransport.createLinkedPair();
+  const capabilities = apps ? { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: [RESOURCE_MIME_TYPE] } } } : {};
+  const client = new Client(identity, { capabilities });
+  t.after(async () => { await client.close(); await server.close(); });
+  await server.connect(s);
+  await client.connect(c);
+  return {
+    list: async () => (await client.listTools()).tools,
+    call: (name, args = {}) => client.callTool({ name, arguments: args }),
+  };
+}
+
+function budget(t, label, tools, expected, maximum) {
+  assert.deepEqual(tools.map((d) => d.name).sort(), [...expected].sort());
+  const size = JSON.stringify(tools, null, 2).length;
+  t.diagnostic(`${label} (${tools.length} tools): ${size} chars < ${maximum}`);
+  assert.ok(size < maximum, `${label}: ${size}`);
+}
+
+test("default full retains every original tool and adds six domains", async (t) => {
+  const { list, call } = await setup(t);
+  const tools = await list();
+  budget(t, "original", tools.filter((d) => original.includes(d.name)), original, 25000);
+  budget(t, "full", tools, [...original, ...domains], 32000);
+  assert.equal((await call("remote_connect")).structuredContent.error.code, "UNKNOWN_TOOL");
+});
+
+test("compact lists and accepts only its ten model tools", async (t) => {
+  const { list, call } = await setup(t, "compact");
+  const tools = await list();
+  budget(t, "compact", tools, compact, 15000);
+  const act = tools.find((d) => d.name === "remote_act");
+  assert.equal(act.annotations.destructiveHint, true);
+  assert.deepEqual(act.inputSchema.properties.condition.enum, ["changed", "stable", "present", "absent"]);
+  for (const name of ["crossdesk_open", "crossdesk_ui_ready", "crossdesk_exec"]) {
+    assert.equal((await call(name)).structuredContent.error.code, "UNKNOWN_TOOL");
+  }
+  const opened = await call("remote_connect");
+  assert.match(opened.structuredContent.next_step, /remote_connect/);
+  const { view_id } = opened.structuredContent;
+  const status = await call("remote_status", { operation: "get_session", view_id, wait_ms: 0 });
+  assert.equal(status.structuredContent.view_id, view_id);
+  assert.equal((await call("remote_status", { operation: "list_sessions", view_id })).structuredContent.error.code, "INVALID_ARGUMENT");
+  assert.equal((await call("remote_connect", { password: "forbidden" })).structuredContent.error.code, "INVALID_ARGUMENT");
+});
+
+test("app-only tools require UI capability, policy and view authentication in both modes", async (t) => {
+  for (const mode of ["full", "compact"]) {
+    const { list, call } = await setup(t, mode, { apps: true });
+    const tools = await list();
+    const ui = tools.filter((d) => d._meta?.ui.visibility.join() === "app");
+    assert.equal(ui.length, 11);
+    assert.equal(tools.length, (mode === "full" ? 37 : 10) + 11);
+    const model = tools.filter((d) => !ui.includes(d));
+    assert.ok(JSON.stringify(model, null, 2).length < (mode === "full" ? 32000 : 15000));
+    const opened = await call(mode === "full" ? "crossdesk_open" : "remote_connect");
+    const auth = opened._meta["crossdesk/ui"];
+    assert.ok(!JSON.stringify(opened.content).includes(auth.ui_token));
+    const wrong = await call("crossdesk_ui_ready", { ...auth, ui_token: "wrong" });
+    assert.equal(wrong.structuredContent.error.code, "VIEW_UNAUTHORIZED");
+    assert.equal((await call("crossdesk_ui_ready", auth)).structuredContent.panel_status, "ready");
+  }
+});
+
+test("stdio CLI uses full by default, env fallback, then explicit flag", async (t) => {
+  const store = await storeFor(t);
+  for (const [env, flags, count] of [
+    [{}, [], 37], [{ CROSSDESK_MCP_TOOLSET: "compact" }, [], 10],
+    [{ CROSSDESK_MCP_TOOLSET: "compact" }, ["--toolset=full"], 37], [{}, ["--toolset=compact"], 10],
+  ]) {
+    const client = new Client(identity);
+    const cli = new StdioClientTransport({
+      command: process.execPath,
+      args: [fileURLToPath(new URL("../dist/main.js", import.meta.url)), "serve", "--stdio",
+        "--config-dir", store.directory, "--panel=off", ...flags],
+      env,
+    });
+    try {
+      await client.connect(cli);
+      assert.equal((await client.listTools()).tools.length, count);
+    } finally { await client.close(); }
+  }
+});
+
+test("key validation retains all 118 keys and strict action and sequence rules", () => {
+  assert.equal(VALID_KEYS.size, 118);
+  for (const key of VALID_KEYS) {
+    for (const type of ["key_press", "key_down", "key_up"]) action.parse({ type, key });
+  }
+  for (const invalid of [
+    { type: "key_press", key: "not_a_key" }, { type: "key_down", key: "F25" },
+    { type: "hotkey", keys: ["META", "META"] }, { type: "semantic_hotkey", action: "unknown" },
+    { type: "sequence", actions: [{ type: "key_down", key: "A" }] },
+    { type: "sequence", actions: [{ type: "type_text", text: "a".repeat(9000) }, { type: "type_text", text: "b".repeat(9000) }] },
+  ]) assert.equal(action.safeParse(invalid).success, false);
+});
+
+test("semantic shortcuts use the remote platform for single actions and sequences", async (t) => {
+  for (const platform of ["macos", "darwin", "windows", "linux"]) {
+    const modifier = ["macos", "darwin"].includes(platform) ? "META" : "CTRL";
+    assert.deepEqual(resolveSemanticHotkey("copy", platform), [modifier, "C"]);
+    assert.deepEqual(resolveSemanticHotkey("paste", platform), [modifier, "V"]);
+  }
+  const { sessions, calls } = await fakeSession(t, { desktop_control: true });
+  const { call } = await setup(t, "compact", { sessions });
+  const send = (action) => call("remote_act", { operation: "action", action, session_id: "s",
+    observation_id: "s_frame", operation_id: "op", observe_after: false });
+  const save = { type: "semantic_hotkey", action: "save" };
+  assert.equal((await send({ type: "key_press", key: "BAD" })).structuredContent.error.code, "INVALID_ARGUMENT");
+  await send(save);
+  await send({ type: "sequence", actions: [save] });
+  assert.deepEqual(calls[0].args.action, { type: "hotkey", keys: ["META", "S"] });
+  assert.deepEqual(calls[1].args.action.actions, [calls[0].args.action]);
+  assert.equal(calls[1].args.action.interval_ms, 100);
+});
+
+test("legacy device profiles, explicit grants, filters and credential-only updates", async (t) => {
+  const device = { ...legacy, alias: "new", device_id: "987654321", tags: ["office", "lab"],
+    permissions: { workspace_diag: true }, route_policy: "lan-first", lan_hint: "host.test",
+    virtual_hosts: { test: "test.local" }, tunnel_allowlist: ["test:443"], vpn_profile: { probe_port: 443 } };
+  const store = await storeFor(t, [legacy, device]);
+  const [old, current] = await store.list();
+  assert.deepEqual(old.permissions, {
+    observe: true, desktop_control: true, workspace_diag: false, workspace_exec: false,
+    network_tunnel: false, browser_bridge: false,
+  });
+  assert.deepEqual(old.tags, []);
+  assert.equal(devicePermissions({ ...legacy, authorization: "observe" }).desktop_control, false);
+  assert.equal(current.permissions.desktop_control, false);
+  assert.deepEqual(await store.list({ permissions: ["workspace_exec"] }), []);
+  const { call } = await setup(t, "compact", { sessions: new Sessions(store, "off") });
+  const filtered = await call("remote_status", { operation: "list_devices", tags: ["office", "lab"], permissions: ["workspace_diag"] });
+  assert.deepEqual(filtered.structuredContent.devices, [current]);
+  assert.deepEqual(await store.list({ tags: ["office", "unknown"] }), []);
+  await store.save({ ...legacy, alias: device.alias, device_id: device.device_id });
+  assert.deepEqual(await store.device(device.alias), deviceSchema.parse(device));
+  for (const invalid of [{ tags: [""] }, { tags: Array(17).fill("a") }, { lan_hint: "" },
+    { route_policy: "unknown" }, { permissions: { admin: true } }, { vpn_profile: { probe_port: 65536 } }])
+    assert.equal(deviceSchema.safeParse({ ...legacy, ...invalid }).success, false);
+});
+
+test("a second instance cannot acquire a device lock until release", async (t) => {
+  const store = await storeFor(t);
+  const other = new DeviceStore(store.directory);
+  const sessions = new Sessions(other, "off");
+  other.device = async () => ({ ...legacy, alias: "another", server: "EXAMPLE.TEST" });
+  other.password = async () => "";
+  const key = "device:example.test:9099:123456789";
+  const release = await store.lock(key);
+  await assert.rejects(other.lock(key), { code: "DEVICE_BUSY" });
+  await assert.rejects(sessions.connectSaved("another", "observe", 0), { code: "DEVICE_BUSY" });
+  await release();
+  await (await other.lock(key))();
+});
+
+// Exercise real session guards and serialization without launching a native process.
+async function fakeSession(t, grants) {
+  const sessions = new Sessions(await storeFor(t), "off");
+  const calls = [];
+  const device = deviceSchema.parse({ ...legacy, permissions: grants });
+  const s = {
+    id: "s", device, permissions: devicePermissions(device), status: { state: "ready", platform: "macos" },
+    native: {
+      sequenceSupported: true,
+      async request(method, args) { calls.push({ method, args }); return { status: "submitted" }; },
+    },
+  };
+  sessions.active.set(s.id, s);
+  return { sessions, calls, s };
+}
+
+test("legacy control never grants access to new domains, and denials precede native requests", async (t) => {
+  const { sessions, calls } = await fakeSession(t, undefined);
+  const { call } = await setup(t, "full", { sessions });
+  for (const [name, args, scope] of [
+    ["exec", { operation_id: "job", command: "example" }, "workspace_exec"],
+    ["exec_status", { operation_id: "job" }, "workspace_exec"],
+    ["fs", { operation: "list" }, "workspace_diag"],
+    ["fs", { operation: "patch", path: "test", patch: "edit", operation_id: "patch" }, "workspace_exec"],
+    ["tunnel", { operation: "list" }, "network_tunnel"],
+    ["vpn_health", {}, "network_tunnel"],
+    ["browser", { operation: "tabs" }, "browser_bridge"],
+  ]) {
+    const result = await call("crossdesk_" + name, { session_id: "s", ...args });
+    assert.equal(result.structuredContent.error.code, "PERMISSION_DENIED");
+    assert.equal(result.structuredContent.error.reason, scope);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("compact domain dispatch checks independent grants and preserves native errors", async (t) => {
+  const { sessions, calls, s } = await fakeSession(t, { workspace_diag: true, observe: false });
+  const { call } = await setup(t, "compact", { sessions });
+  const invoke = (tool, operation, args = {}) => call("remote_" + tool, { session_id: "s", operation, ...args });
+  await invoke("fs", "stat", { path: "test" });
+  assert.equal((await invoke("fs", "rollback", { operation_id: "edit" })).structuredContent.error.code, "PERMISSION_DENIED");
+  assert.equal((await invoke("observe", "screenshot")).structuredContent.error.code, "PERMISSION_DENIED");
+  s.permissions = permissions.parse({ workspace_exec: true, network_tunnel: true, browser_bridge: true });
+  await invoke("exec", "run", { operation_id: "job", command: "example" });
+  await invoke("exec", "output", { operation_id: "job" });
+  await invoke("fs", "transfer_status", { operation_id: "transfer" });
+  await invoke("tunnel", "list");
+  await invoke("status", "vpn_health");
+  await invoke("browser", "tabs");
+  assert.deepEqual(calls.map((c) => c.method), ["fs", "exec", "exec_status", "fs", "tunnel", "vpn_health", "browser"]);
+  assert.equal(calls[2].args.operation, "output");
+  assert.equal(calls[3].args.operation, "transfer_status");
+  assert.ok(calls.every((c) => !("session_id" in c.args)));
+  s.native.request = async () => { throw new Failure("UNSUPPORTED_METHOD"); };
+  assert.equal((await invoke("browser", "tabs")).structuredContent.error.code, "NOT_SUPPORTED_YET");
+  s.status.human_paused = true;
+  assert.equal((await invoke("browser", "tabs")).structuredContent.error.code, "CONTROL_DENIED");
+});
+
+test("browser host selection and launcher safety", () => {
+  assert.equal(browserHost({ name: "codex-mcp-client" }), "codex");
+  assert.equal(browserHost({ name: "dsh-mcp-client" }), "deepseek-harness");
+  for (const name of ["Antigravity", "agy", "AGY-mcp-client", "my-antigravity-mcp-client"])
+    assert.equal(browserHost({ name }), "antigravity");
+  assert.equal(browserHost({ name: "unknown" }), undefined);
+  assert.equal(browserHost(undefined), undefined);
+  for (const word of ["browser_launch_url", "pairing_command", "crossdesk_get_session", "remote_status", "25000"])
+    assert.ok(browserNextStep("antigravity").includes(word));
+});
+
+test("compact video preference applies once and a preview failure preserves the session", async (t) => {
+  const sessions = new Sessions(await storeFor(t), "off");
+  const seen = [];
+  sessions.connectSaved = async (alias, mode, display) => {
+    assert.deepEqual([alias, mode, display], ["old", "observe", 0]);
+    return { session_id: "saved", state: "ready" };
+  };
+  sessions.videoSettings = async (p) => {
+    seen.push(p);
+    if (p.video_mode === "paused") throw new Failure("VIDEO_SETTINGS_UNSUPPORTED");
+    return { video_mode: p.video_mode };
+  };
+  const { call } = await setup(t, "compact", { sessions });
+  const saved = await call("remote_connect", { device_alias: "old", video_mode: "paused" });
+  assert.equal(saved.structuredContent.session_id, "saved");
+  assert.equal(saved.structuredContent.video_error.code, "VIDEO_SETTINGS_UNSUPPORTED");
+  const panel = await call("remote_connect", { video_mode: "ai_throttle" });
+  const { view_id } = panel.structuredContent;
+  assert.equal(seen.length, 1);
+  sessions.waitForConnection = async () => ({ view_id, session_id: "panel", state: "ready" });
+  const poll = () => call("remote_status", { operation: "get_session", view_id });
+  assert.equal((await poll()).structuredContent.video_settings.video_mode, "ai_throttle");
+  await poll();
+  assert.deepEqual(seen, [
+    { session_id: "saved", video_mode: "paused" },
+    { session_id: "panel", video_mode: "ai_throttle" },
+  ]);
+});
+
+test("desktop filters, stale references and human takeover stay scoped to the session", async (t) => {
+  const { sessions, s, calls } = await fakeSession(t, { desktop_control: true });
+  const { call } = await setup(t, "compact", { sessions });
+  await call("remote_observe", { operation: "tree", pid: 5, max_depth: 2, session_id: "s" });
+  assert.deepEqual(calls[0].args, { operation: "tree", pid: 5, max_depth: 2, max_nodes: 128 });
+  const stale = await call("remote_act", { session_id: "s", operation_id: "press", operation: "desktop_action",
+    action: { operation: "press", snapshot_id: "other_snapshot", element_id: 0 } });
+  assert.equal(stale.structuredContent.error.code, "STALE_UI_SNAPSHOT");
+  const handoff = (operation) => call("remote_handoff", { session_id: "s", operation });
+  await handoff("pause");
+  await handoff("resume");
+  assert.deepEqual(calls.slice(1).map((c) => c.args), [{ enabled: false }, { enabled: true }]);
+  assert.equal((await handoff("take_over")).structuredContent.error.code, "NOT_READY");
+  const v = sessions.create("browser");
+  v.session = s.id;
+  v.ready = true;
+  s.native.viewerInputSupported = true;
+  s.native.request = async (method, args) => {
+    calls.push({ method, args });
+    return { human_paused: true };
+  };
+  await handoff("take_over");
+  assert.deepEqual(calls.at(-1), { method: "viewer_control", args: { operation: "take_over", owner: v.id } });
+  assert.equal((await handoff("resume")).structuredContent.error.code, "CONTROL_DENIED");
+  assert.equal(calls.length, 4);
+});
+
+test("legacy transfers keep their native interface but cannot bypass explicit workspace restrictions", async (t) => {
+  const { sessions, calls, s } = await fakeSession(t, undefined);
+  const { call } = await setup(t, "full", { sessions });
+  const status = () => call("crossdesk_files_status", { session_id: "s", operation_id: "transfer" });
+  await status();
+  assert.equal(calls[0].method, "files");
+  s.device.permissions = s.permissions = permissions.parse({ desktop_control: true });
+  assert.equal((await status()).structuredContent.error.code, "PERMISSION_DENIED");
+  assert.equal(calls.length, 1);
+});
