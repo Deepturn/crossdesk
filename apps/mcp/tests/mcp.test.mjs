@@ -216,7 +216,7 @@ test("legacy control never grants access to new domains, and denials precede nat
     ["exec", { operation_id: "job", command: "example" }, "workspace_exec"],
     ["exec_status", { operation_id: "job" }, "workspace_exec"],
     ["fs", { operation: "list" }, "workspace_diag"],
-    ["fs", { operation: "patch", path: "test", patch: "edit", operation_id: "patch" }, "workspace_exec"],
+    ["fs", { operation: "patch", path: "test", target: "before", replacement: "edit", operation_id: "patch" }, "workspace_exec"],
     ["tunnel", { operation: "list" }, "network_tunnel"],
     ["vpn_health", {}, "network_tunnel"],
     ["browser", { operation: "tabs" }, "browser_bridge"],
@@ -233,7 +233,7 @@ test("compact domain dispatch checks independent grants and preserves native err
   const { call } = await setup(t, "compact", { sessions });
   const invoke = (tool, operation, args = {}) => call("remote_" + tool, { session_id: "s", operation, ...args });
   await invoke("fs", "stat", { path: "test" });
-  assert.equal((await invoke("fs", "rollback", { operation_id: "edit" })).structuredContent.error.code, "PERMISSION_DENIED");
+  assert.equal((await invoke("fs", "rollback", { operation_id: "edit", path: "file", backup_path: "file.bak" })).structuredContent.error.code, "PERMISSION_DENIED");
   assert.equal((await invoke("observe", "screenshot")).structuredContent.error.code, "PERMISSION_DENIED");
   s.permissions = permissions.parse({ workspace_exec: true, network_tunnel: true, browser_bridge: true });
   await invoke("exec", "run", { operation_id: "job", command: "example" });
@@ -242,9 +242,9 @@ test("compact domain dispatch checks independent grants and preserves native err
   await invoke("tunnel", "list");
   await invoke("status", "vpn_health");
   await invoke("browser", "tabs");
-  assert.deepEqual(calls.map((c) => c.method), ["fs", "exec", "exec_status", "fs", "tunnel", "vpn_health", "browser"]);
-  assert.equal(calls[2].args.operation, "output");
-  assert.equal(calls[3].args.operation, "transfer_status");
+  assert.deepEqual(calls.map((c) => c.method), ["fs", "exec_run", "exec_output", "files", "tunnel_list", "vpn_health", "browser"]);
+  assert.deepEqual(calls[2].args, { operation_id: "job" });
+  assert.equal(calls[3].args.operation, "status");
   assert.ok(calls.every((c) => !("session_id" in c.args)));
   s.native.request = async () => { throw new Failure("UNSUPPORTED_METHOD"); };
   assert.equal((await invoke("browser", "tabs")).structuredContent.error.code, "NOT_SUPPORTED_YET");
@@ -452,3 +452,120 @@ if (process.argv[2] === "doctor") {
     assert.equal(connected.flags[0], "turn-tcp");
     assert.equal(view.pendingVideo, undefined);
   });
+
+test("remote wait uses one desktop request, extends native timeout and scopes the snapshot", async (t) => {
+  const { sessions, calls, s } = await fakeSession(t, { observe: true });
+  const { call } = await setup(t, "compact", { sessions });
+  s.status.capabilities = { remote_wait_ui: true };
+  s.native.request = async (method, args, timeout) => {
+    calls.push({ method, args, timeout });
+    return { matched: true, snapshot_id: "ui_1", elements: [{ name: "Submit" }] };
+  };
+  const wait = { session_id: "s", operation: "wait_ui", scope: "windows", role: "button",
+    text: "Submit", pid: 8, case_sensitive: true, condition: "present", timeout_ms: 15000 };
+  const { structuredContent: result } = await call("remote_act", wait);
+  assert.equal(result.snapshot_id, "s_ui_1");
+  assert.deepEqual(result.matches, [{ name: "Submit" }]);
+  const { session_id, ...args } = wait;
+  assert.deepEqual(calls, [{ method: "desktop", args, timeout: 20000 }]);
+  const invalid = await call("remote_act", { ...wait, timeout_ms: 15001 });
+  assert.equal(invalid.structuredContent.error.code, "INVALID_ARGUMENT");
+  s.permissions.observe = false;
+  assert.equal((await call("remote_act", wait)).structuredContent.error.code, "PERMISSION_DENIED");
+  assert.equal(calls.length, 1);
+});
+
+test("legacy wait polls and never infers absence from a partial tree", async (t) => {
+  const { sessions, calls, s } = await fakeSession(t, { observe: true });
+  s.native.request = async (method, args) => {
+    calls.push({ method, args });
+    return { elements: [], truncated: calls.length === 1 };
+  };
+  const query = { session_id: "s", condition: "absent", text: "pending", timeout_ms: 1500 };
+  assert.equal((await sessions.waitUI(query)).matched, true);
+  assert.deepEqual(calls.map((c) => c.args.operation), ["tree", "tree"]);
+  calls.length = 0;
+  assert.deepEqual(await sessions.waitUI({ ...query, timeout_ms: 0 }),
+    { matched: false, wait_timed_out: true, search_incomplete: true });
+});
+
+test("full and compact reject malformed tunnel, exec and fs requests before dispatch", async (t) => {
+  const { sessions, calls } = await fakeSession(t, { workspace_exec: true, workspace_diag: true, network_tunnel: true });
+  for (const mode of ["compact", "full"]) {
+    const { call } = await setup(t, mode, { sessions });
+    for (const [tool, args] of [
+      ["exec", { command: "x" }], ["exec", { operation_id: "id", command: " " }],
+      ["exec", { command: "x", operation_id: "id", timeout_ms: 0 }],
+      ["tunnel", { operation: "open_forward", target_port: 80 }],
+      ["tunnel", { operation: "open_forward", target_host: "host", target_port: 0 }],
+      ["tunnel", { operation: "open_socks5", local_port: 65536 }],
+      ["tunnel", { operation: "open_socks5", listen_host: "0.0.0.0" }],
+      ["tunnel", { operation: "close" }], ["tunnel", { operation: "list", local_port: 99 }],
+      ["fs", { operation: "grep", path: "test" }],
+      ["fs", { operation: "read_lines", path: "test", start_line: 30, end_line: 2 }],
+      ["fs", { operation: "tail", path: "test", lines: 1001 }],
+      ["fs", { operation: "patch", path: "test", target: "old", replacement: "new" }],
+      ["fs", { operation: "rollback", path: "test", operation_id: "id" }],
+    ]) {
+      const result = await call((mode === "full" ? "crossdesk_" : "remote_") + tool, {
+        session_id: "s", ...(mode === "compact" && tool === "exec" && { operation: "run" }), ...args,
+      });
+      assert.equal(result.structuredContent.error?.code, "INVALID_ARGUMENT", JSON.stringify(args));
+    }
+  }
+  assert.equal(calls.length, 0);
+});
+
+test("mux method names, file ranges, browser target, filters and profile defaults reach native", async (t) => {
+  const { sessions, calls, s } = await fakeSession(t, {
+    workspace_exec: true, workspace_diag: true, network_tunnel: true, browser_bridge: true,
+  });
+  s.device.virtual_hosts = { app: "192.0.2.1" };
+  s.device.tunnel_allowlist = ["app:443"];
+  s.device.vpn_profile = { process: "client", probe_host: "app", probe_port: 443 };
+  const { call } = await setup(t, "compact", { sessions });
+  const invoke = async (tool, operation, args) => {
+    const result = await call("remote_" + tool, { session_id: "s", operation, ...args });
+    assert.equal(result.isError, undefined, JSON.stringify(result.structuredContent));
+    return calls.at(-1);
+  };
+  for (const op of ["status", "output", "cancel"])
+    assert.deepEqual(await invoke("exec", op, { job_id: "job" }), { method: "exec_" + op, args: { job_id: "job" } });
+  assert.deepEqual(await invoke("fs", "read_lines", { path: "a", start_line: 2, limit: 20 }),
+    { method: "fs", args: { operation: "read_lines", path: "a", start_line: 2, end_line: 21 } });
+  assert.deepEqual(await invoke("browser", "tabs", { tab_id: "tab", port: 9222 }),
+    { method: "browser", args: { operation: "tabs", target_id: "tab", port: 9222 } });
+  assert.deepEqual(await invoke("tunnel", "open_forward", { local_port: 0, target_host: "app", target_port: 443 }),
+    { method: "tunnel_open", args: { mode: "forward", listen_port: 0, target_host: "app", target_port: 443,
+      virtual_hosts: s.device.virtual_hosts, tunnel_allowlist: ["app:443"],
+      vpn_profile: { process_name: "client", probe_host: "192.0.2.1", probe_port: 443 } } });
+  assert.equal((await invoke("tunnel", "open_socks5", {})).args.mode, "socks5");
+  assert.deepEqual(await invoke("tunnel", "close", { tunnel_id: "local" }),
+    { method: "tunnel_close", args: { tunnel_id: "local" } });
+  assert.deepEqual(await invoke("status", "vpn_health", { process_name: "override" }),
+    { method: "vpn_health", args: { process_name: "override", probe_host: "192.0.2.1", probe_port: 443 } });
+  const filters = { focused_only: true, text_contains: "abc", role_filter: "text", window_title_contains: "window" };
+  assert.deepEqual((await invoke("capture", "tree", filters)).args,
+    { operation: "tree", max_nodes: 128, max_depth: 8, ...filters });
+});
+
+test("VPN recovery only wakes authorized video on explicit request, otherwise requests handoff", async (t) => {
+  const { sessions, calls, s } = await fakeSession(t, { network_tunnel: true });
+  s.native.request = async (method, args) => {
+    calls.push({ method, args });
+    if (method === "tunnel_open") throw new Failure("VPN_PROCESS_DOWN");
+    if (method === "vpn_health") return { healthy: false, reason: "VPN_ROUTE_DOWN" };
+    if (method === "video_settings") return { preview_request: 5, video_mode: "live" };
+    return { preview_ack: 5, preview_accepted: true, state: "ready" };
+  };
+  const params = { session_id: "s", auto_wake: true };
+  assert.deepEqual(await sessions.vpnHealth(params),
+    { healthy: false, reason: "VPN_ROUTE_DOWN", recovery_action: "woke_video_for_vpn_check" });
+  assert.deepEqual(calls[1], { method: "video_settings", args: { fps: 1 } });
+  s.status.capabilities = { headless: true };
+  assert.deepEqual(await sessions.tunnelOp({ ...params, operation: "open_socks5" }),
+    { healthy: false, reason: "VPN_PROCESS_DOWN", recovery_action: "handoff_required" });
+  s.status.capabilities.headless = false;
+  assert.equal((await sessions.vpnHealth({ ...params, auto_wake: false })).recovery_action, "handoff_required");
+  assert.equal(calls.filter((c) => c.method === "video_settings").length, 1);
+});

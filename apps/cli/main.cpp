@@ -1,5 +1,6 @@
 #include "terminal_io.h"
 #include "agent.h"
+#include "local_tunnel.h"
 #include <algorithm>
 #include <cerrno>
 #include <clocale>
@@ -1028,6 +1029,72 @@ int Bridge(int fd, SessionOptions options, int password_fd) {
   s.Disconnect();
   return interrupted ? 130 : 0;
 }
+const char *tunnel_help = R"(crossdesk-cli tunnel <9-digit-device-id> [--server host] [--port 9099] [--turn-mode auto|udp|tcp]
+    [--route-policy auto|lan-first|turn-tcp] [--lan-hint HOST[:PORT]] [--password-fd 3]
+    [-L [127.0.0.1:]local_port:remote_host:remote_port]... [-D [127.0.0.1:]socks_port]...
+Only 127.0.0.1 is accepted. Port 0 selects a free port. Ctrl+C or stdin EOF stops all tunnels.
+)";
+
+json TunnelOption(bool socks, std::string spec) {
+  if (spec.rfind("127.0.0.1:", 0) == 0) spec.erase(0, 10);
+  auto port = [](const std::string &value, int minimum) {
+    if (value.empty() || value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos)
+      throw std::invalid_argument("invalid tunnel port or bind address");
+    int number = std::stoi(value);
+    if (number < minimum || number > 65535) throw std::invalid_argument("invalid tunnel port");
+    return number;
+  };
+  if (socks) return {{"mode", "socks5"}, {"listen_port", port(spec, 0)}};
+  auto first = spec.find(':'), last = spec.rfind(':');
+  if (first == last || last <= first + 1 || spec.find(':', first + 1) != last)
+    throw std::invalid_argument("expected [127.0.0.1:]local_port:remote_host:remote_port");
+  return {{"mode", "forward"}, {"listen_port", port(spec.substr(0, first), 0)},
+          {"target_host", spec.substr(first + 1, last - first - 1)},
+          {"target_port", port(spec.substr(last + 1), 1)}};
+}
+
+int Tunnel(int fd, SessionOptions options, const std::string &device,
+           int password_fd, const std::vector<json> &specs) {
+  if (specs.empty()) throw std::invalid_argument("tunnel requires -L or -D");
+  Output output(fd);
+  ControllerSession session;
+  LocalTunnels tunnels(session.Mux());
+  options.fps = 0;
+  session.Connect(options, device, password_fd < 0 ? Password() : SecretFd(password_fd));
+  NonBlocking input(0);
+  bool listening = false;
+  const auto deadline = Clock::now() + options.timeout + std::chrono::seconds(5);
+  while (!interrupted) {
+    session.Tick();
+    if (session.Finished()) throw std::runtime_error(session.Status().at("error").get<std::string>());
+    if (!listening && Clock::now() >= deadline)
+      throw std::runtime_error("TUNNEL_CAPABILITIES_TIMEOUT");
+    if (!listening && session.Connected() && session.CapabilitiesReceived()) {
+      auto caps = session.Status().at("capabilities");
+      if (caps.value("agent_mux", json{}) != true || caps.value("tunnel", json{}) == false)
+        throw std::runtime_error("TUNNEL_UNSUPPORTED");
+      std::string lines = json{{"event", "connected"}, {"active_route", session.Status()["active_route"]}}.dump() + "\n";
+      for (const auto &spec : specs) {
+        auto status = tunnels.Open(spec);
+        status["event"] = "listening";
+        lines += status.dump() + "\n";
+      }
+      output.Put(std::move(lines));
+      listening = true;
+    }
+    tunnels.Poll();
+    output.Pump();
+    char bytes[256];
+    const auto n = Read(0, bytes, sizeof(bytes));
+    if (!n || (n < 0 && errno != EAGAIN && errno != EINTR)) break;
+    output.Wait(0);
+  }
+  tunnels.Clear();
+  session.Tick();
+  session.Disconnect();
+  return interrupted ? 130 : 0;
+}
+
 const char *help = R"(crossdesk-cli <9-digit-device-id> [--renderer auto|ansi|kitty|sixel] [--fps 1..30]
                [--display 0..63] [--control] [--server host] [--port 9099]
                [--turn-mode auto|udp|tcp] [--route-policy auto|lan-first|turn-tcp] [--lan-hint HOST[:PORT]]
@@ -1035,6 +1102,7 @@ const char *help = R"(crossdesk-cli <9-digit-device-id> [--renderer auto|ansi|ki
                [--cell-aspect auto|0.2..2]
 crossdesk-cli view <9-digit-device-id> [options] (compatibility alias)
 crossdesk-cli doctor [--json]
+crossdesk-cli tunnel <9-digit-device-id> [-L [127.0.0.1:]local_port:remote_host:remote_port]... [-D [127.0.0.1:]socks_port]...
 crossdesk-cli bridge --stdio [--password-fd 3] [--server host] [--port 9099] [--turn-mode auto|udp|tcp]
 crossdesk-cli agent --stdio [--password-fd 3] [--video-ws] [--server host] [--port 9099] [--turn-mode auto|udp|tcp]
 
@@ -1105,8 +1173,12 @@ int main(int argc, char **argv) {
       std::cout << d.dump(argc == 3 ? -1 : 2) << "\n";
       return 0;
     }
+    if (command == "tunnel" && argc == 3 && std::string(argv[2]) == "--help") {
+      std::cout << tunnel_help;
+      return 0;
+    }
     int i = 2;
-    if (command != "view" && command != "bridge" && command != "agent") {
+    if (command != "view" && command != "bridge" && command != "agent" && command != "tunnel") {
       if (command.find_first_not_of("0123456789") != std::string::npos)
         throw std::invalid_argument(
             "expected a 9-digit device ID or a command; use --help");
@@ -1118,10 +1190,11 @@ int main(int argc, char **argv) {
     AnsiDetail detail = AnsiDetail::Quadrant;
     double zoom = 1, cell_aspect = 0;
     bool control = false, stdio = false, native = false, fps_explicit = false;
-    int secret_fd = 3;
+    int secret_fd = command == "tunnel" ? -1 : 3;
+    std::vector<json> tunnels;
     bool video_websocket = false;
     if (command == "agent") options.fps = 30;
-    if (command == "view") {
+    if (command == "view" || command == "tunnel") {
       if (i >= argc)
         throw std::invalid_argument("device ID required");
       device = argv[i++];
@@ -1140,7 +1213,7 @@ int main(int argc, char **argv) {
       std::string a = argv[i];
       if (a == "--control" && command == "view")
         control = true;
-      else if (a == "--stdio" && command != "view")
+      else if (a == "--stdio" && (command == "bridge" || command == "agent"))
         stdio = true;
       else if (a == "--video-ws" && command == "agent")
         video_websocket = true;
@@ -1150,7 +1223,9 @@ int main(int argc, char **argv) {
           throw std::invalid_argument("option value missing");
         std::string value = equal == std::string::npos ? argv[++i] : a.substr(equal + 1);
         a = a.substr(0, equal);
-        if (a == "--server")
+        if (command == "tunnel" && (a == "-L" || a == "-D"))
+          tunnels.push_back(TunnelOption(a == "-D", value));
+        else if (a == "--server")
           options.host = value;
         else if (a == "--port")
           options.port = number(value, 1, 65535);
@@ -1204,7 +1279,7 @@ int main(int argc, char **argv) {
     if (renderer != "auto" && renderer != "ansi" && renderer != "kitty" &&
         renderer != "sixel")
       throw std::invalid_argument("unknown renderer");
-    if (command != "view" && !stdio)
+    if (command != "view" && command != "tunnel" && !stdio)
       throw std::invalid_argument("automation and bridge require --stdio");
     Descriptor output(Duplicate(1));
     if (output.value < 0)
@@ -1227,6 +1302,7 @@ int main(int argc, char **argv) {
                      .dump()
               << "\n";
     try {
+      if (command == "tunnel") return Tunnel(output.value, options, device, secret_fd, tunnels);
       return command == "view" ? View(options, device, renderer, control,
                                       output.value, detail, zoom, native,
                                       cell_aspect, fps_explicit)

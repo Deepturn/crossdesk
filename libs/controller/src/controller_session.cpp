@@ -32,6 +32,21 @@ std::vector<std::string> LocalAddresses() {
 }
 } // namespace
 
+ControllerSession::ControllerSession()
+    : mux_(std::make_unique<ControllerMux>(
+          [this](const std::string &bytes) {
+            if (!Connected() || !peer_) return -1;
+            const int rc = MiniRtcSendReliableDataFrame(peer_, bytes.data(), bytes.size(), kAgentMuxStream);
+            if (!rc) {
+              std::lock_guard lock(mutex_);
+              bytes_sent_ += bytes.size();
+            }
+            return rc;
+          },
+          [this] {
+            return peer_ ? MiniRtcGetReliableDataQueuedBytes(peer_, kAgentMuxStream, nullptr, 0) : -1;
+          })) {}
+
 ControllerSession::~ControllerSession() { Disconnect(); }
 void ControllerSession::Enqueue(Event e) noexcept {
   try {
@@ -67,6 +82,11 @@ void ControllerSession::Data(const char *data, size_t n, const char *, size_t,
     if (data && n) {
       std::lock_guard lock(session.mutex_);
       session.bytes_received_ += n;
+    }
+    if (stream && sn == sizeof(kAgentMuxStream) - 1 &&
+        std::string_view(stream, sn) == kAgentMuxStream) {
+      session.mux_->OnInboundBytes(data, n);
+      return;
     }
     if (data && n && n <= 256 * 1024 && stream && sn < 64) {
       const std::string_view source(stream, sn);
@@ -176,6 +196,7 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
   clipboard_ready_ = false;
   clipboard_assembler_ = {};
   displays_.clear();
+  zero_displays_ = false;
   host_platform_ = HostPlatform::Unknown;
   preview_supported_ = resolution_ = high_frame_rate_ = fps15_ = bandwidth_ = text_supported_ =
       false;
@@ -226,6 +247,7 @@ void ControllerSession::StartPeer(bool direct) {
   MiniRtcAddDataStream(peer_, web_clipboard::kStream, true);
   MiniRtcAddDataStream(peer_, kFileStream, true);
   MiniRtcAddDataStream(peer_, kFileFeedbackStream, true);
+  MiniRtcAddDataStream(peer_, kAgentMuxStream, true);
   if (direct) {
     if (!direct_.Start(peer_, options_.lan_hint, password_, {}, false,
                        [this](MiniRtcConnectionStatus status, const std::string &) {
@@ -242,6 +264,7 @@ void ControllerSession::FallbackToSignaling() {
   // before reusing the owner, keeping the password only for this fallback.
   direct_.Stop();
   if (peer_) MiniRtcDestroyPeer(&peer_);
+  mux_->Reset();
   options_.turn_mode = MiniRtcTurnForceTcp;
   StartPeer(false);
 }
@@ -423,7 +446,6 @@ void ControllerSession::Tick() {
             if (j.value("ok", json{}) == true && j.value("result", json{}).is_object()) {
               remote_capabilities_ = j["result"];
               capabilities_received_ = true;
-              if (!options_.fps && !preview_request_) Preview();
             }
             if (remote_capabilities_.value("clipboard", json{}) == true)
               Send(web_clipboard::kStream, web_clipboard::Frame(
@@ -460,15 +482,17 @@ void ControllerSession::Tick() {
         high_frame_rate_ = a.i.supports_high_frame_rate;
         bandwidth_ = a.i.supports_deskhub_bandwidth;
         text_supported_ = a.i.supports_text_input;
-        if (!displays_.empty() && !SelectDisplay(options_.display))
-          Fail("display_not_available");
-        else
-          Preview();
+        zero_displays_ = displays_.empty();
+        if (!zero_displays_ && remote_capabilities_.value("headless", json{}) != true) {
+          if (!SelectDisplay(options_.display)) Fail("display_not_available");
+          else Preview();
+        }
       }
       FreeRemoteAction(a);
     }
   }
   if (Connected()) CheckLiveness();
+  if (Connected()) mux_->Poll();
   if (files_) files_->Tick();
 }
 bool ControllerSession::Send(const char *stream, const std::string &payload) {
@@ -495,6 +519,7 @@ void ControllerSession::ClosePeers() {
     if (!using_direct_) MiniRtcLeaveConnection(peer_, device_.c_str());
     MiniRtcDestroyPeer(&peer_);
   }
+  mux_->Reset();
   using_direct_ = false;
   std::fill(password_.begin(), password_.end(), '\0');
   password_.clear();
@@ -557,10 +582,8 @@ void ControllerSession::SetPreview(int fps, int w, int h, int quality,
   Preview();
 }
 void ControllerSession::Preview() {
-  const bool headless_pause = !options_.fps &&
-      (remote_capabilities_.value("video", json{}) == false ||
-       remote_capabilities_.value("headless", json{}) == true);
-  if (!Connected() || (!preview_supported_ && !headless_pause))
+  if (!Connected() || displays_.empty() || !preview_supported_ ||
+      remote_capabilities_.value("headless", json{}) == true)
     return;
   PreviewSubscription s;
   s.request_id = ++preview_request_;
@@ -662,6 +685,8 @@ std::optional<DecodedFrame> ControllerSession::TakeFrame(DecodedFrame *recycle) 
   return frames_.Take(recycle);
 }
 json ControllerSession::Status() const {
+  auto capabilities = remote_capabilities_;
+  if (zero_displays_) capabilities["video"] = false;
   json ds = json::array();
   for (size_t i = 0; i < displays_.size(); ++i)
     ds.push_back({{"index", i}, {"name", displays_[i].name},
@@ -690,7 +715,7 @@ json ControllerSession::Status() const {
           {"text_input", text_supported_},
           {"audio", {{"enabled", audio_enabled_}, {"sample_rate", 48000}, {"channels", 1},
                      {"format", "s16le"}, {"received", audio_sequence_}, {"dropped", audio_dropped_}}},
-          {"capabilities", remote_capabilities_},
+          {"capabilities", capabilities},
           {"clipboard_ready", clipboard_ready_},
           {"preview_supported", preview_supported_},
           {"preview_resolution_supported", resolution_},

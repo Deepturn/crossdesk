@@ -9,6 +9,7 @@
 
 #include <chrono>
 #include <controller_files.h>
+#include <controller_mux.h>
 #include <deque>
 #include <minirtc.h>
 #include <mobile_direct_connection.h>
@@ -72,7 +73,8 @@ struct SessionOptions {
 // regularly. Library callbacks only enqueue bounded events or copy one frame.
 class ControllerSession {
 public:
-  ControllerSession() = default;
+  ControllerSession();
+  ControllerMux &Mux() { return *mux_; }
   ~ControllerSession();
   void Connect(SessionOptions options, std::string device,
                std::string password);
@@ -152,6 +154,8 @@ private:
   // Direct initialization runs on the LAN worker after StartPeer returns.
   MiniRtcParams parameters_{};
   MiniRtcPeerPtr *peer_ = nullptr;
+  std::unique_ptr<ControllerMux> mux_;
+  bool zero_displays_ = false;
   std::string state_ = "idle", error_, device_, password_, client_id_;
   nlohmann::json remote_capabilities_ = nlohmann::json::object();
   uint64_t remote_sequence_ = 0, capability_request_ = 0;

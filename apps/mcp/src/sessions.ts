@@ -961,7 +961,8 @@ export class Sessions {
   }
   private async bridge(s: Session, method: string, args: Data, signal?: AbortSignal): Promise<Data> {
     try {
-      return await s.native.request(method, args, 7000, signal);
+      const timeout = method === "exec_run" ? (args.timeout_ms ?? 5000) + 7000 : 12000;
+      return await s.native.request(method, args, timeout, signal);
     } catch (error) {
       if (error instanceof Failure) {
         if (error.code === "UNSUPPORTED_METHOD") throw new Failure("NOT_SUPPORTED_YET");
@@ -972,36 +973,87 @@ export class Sessions {
       throw error;
     }
   }
-  async execCommand({ session_id, ...args }: z.infer<typeof execCommand>, signal?: AbortSignal) {
-    return this.bridge(this.domainSession(session_id, "workspace_exec"), "exec", args, signal);
+  async execCommand({ session_id, mode = "exec", ...args }: z.infer<typeof execCommand>, signal?: AbortSignal) {
+    const s = this.domainSession(session_id, "workspace_exec");
+    return this.bridge(s, "exec_run", { ...args, mode }, signal);
   }
-  async execStatus({ session_id, ...args }: z.infer<typeof execStatus>, signal?: AbortSignal) {
-    return this.bridge(this.domainSession(session_id, "workspace_exec"), "exec_status", args, signal);
+  async execStatus({ session_id, operation, ...args }: z.infer<typeof execStatus>, signal?: AbortSignal) {
+    return this.bridge(this.domainSession(session_id, "workspace_exec"), "exec_" + operation, args, signal);
   }
   async fsOp({ session_id, ...args }: z.infer<typeof fsOp>, signal?: AbortSignal) {
     const read = ["list", "read_lines", "tail", "grep", "stat", "sha256"].includes(args.operation);
     const s = this.domainSession(session_id, read ? "workspace_diag" : "workspace_exec");
-    // The legacy "files" method requires desktop control, independent of workspace grants.
-    return this.bridge(s, "fs", args, signal);
+    if (["list", "upload", "download", "transfer_status", "transfer_cancel"].includes(args.operation))
+      return this.files({ session_id, ...args, operation: args.operation.replace(/^transfer_/, "") }, signal);
+    const { limit, patch, ...params } = args;
+    if (limit !== undefined) {
+      if (args.operation === "read_lines") params.end_line = (args.start_line ?? 1) + limit - 1;
+      if (args.operation === "tail") params.lines = limit;
+      if (args.operation === "grep") params.max_matches = limit;
+    }
+    if (patch !== undefined) params.replacement = patch;
+    return this.bridge(s, "fs", params, signal);
   }
-  async tunnelOp({ session_id, ...args }: z.infer<typeof tunnelOp>, signal?: AbortSignal) {
+  private vpnParams(s: Session, overrides: Data = {}) {
+    const { process, ...profile } = s.device.vpn_profile ?? {};
+    const params: Data = { ...profile, ...(process && { process_name: process }), ...overrides };
+    const hosts = s.device.virtual_hosts;
+    if (params.probe_host && hosts && Object.hasOwn(hosts, params.probe_host))
+      params.probe_host = hosts[params.probe_host];
+    return params;
+  }
+  private async networkRequest(s: Session, method: "vpn_health" | "tunnel_open", args: Data,
+    wake: boolean, signal?: AbortSignal): Promise<Data> {
+    const down = (reason: unknown) => reason === "VPN_PROCESS_DOWN" || reason === "VPN_ROUTE_DOWN";
+    let result: Data;
+    try {
+      result = await this.bridge(s, method, args, signal);
+    } catch (error) {
+      if (!(error instanceof Failure) || !down(error.code)) throw error;
+      result = { reason: error.code };
+    }
+    const reason = result.reason ?? result.error?.code ?? result.error;
+    if (!down(reason)) return result;
+    let recovery_action = "handoff_required";
+    if (wake && s.permissions.observe && !s.status.capabilities?.headless &&
+        s.status.capabilities?.video !== false && !s.status.human_paused && !s.recovering && !s.closing) {
+      try {
+        const status = await this.videoSettings({ session_id: s.id, fps: 1 }, signal);
+        if (!status.wait_timed_out && status.preview_accepted === true && !status.error)
+          recovery_action = "woke_video_for_vpn_check";
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        // A rejected preview must not hide the VPN failure or trigger a retry.
+      }
+    }
+    return { ...result, healthy: false, reason, recovery_action };
+  }
+  async tunnelOp({ session_id, operation, local_port, auto_wake = false, ...args }: z.infer<typeof tunnelOp>,
+    signal?: AbortSignal) {
     const s = this.domainSession(session_id, "network_tunnel");
-    return this.bridge(s, "tunnel", {
-      ...args, virtual_hosts: s.device.virtual_hosts, tunnel_allowlist: s.device.tunnel_allowlist,
-    }, signal);
+    if (operation === "list" || operation === "close")
+      return this.bridge(s, "tunnel_" + operation, args, signal);
+    const profile = s.device.vpn_profile && this.vpnParams(s);
+    return this.networkRequest(s, "tunnel_open", {
+      ...args, mode: operation === "open_forward" ? "forward" : "socks5", listen_port: local_port ?? 0,
+      ...(s.device.virtual_hosts && { virtual_hosts: s.device.virtual_hosts }),
+      ...(s.device.tunnel_allowlist && { tunnel_allowlist: s.device.tunnel_allowlist }),
+      ...(profile && { vpn_profile: profile }),
+    }, auto_wake, signal);
   }
-  async vpnHealth({ session_id }: z.infer<typeof vpnHealth>, signal?: AbortSignal) {
+  async vpnHealth({ session_id, auto_wake = false, ...args }: z.infer<typeof vpnHealth>, signal?: AbortSignal) {
     const s = this.domainSession(session_id, "network_tunnel");
-    return this.bridge(s, "vpn_health", { vpn_profile: s.device.vpn_profile }, signal);
+    return this.networkRequest(s, "vpn_health", this.vpnParams(s, args), auto_wake, signal);
   }
-  async browserOp({ session_id, ...args }: z.infer<typeof browserOp>, signal?: AbortSignal) {
+  async browserOp({ session_id, tab_id, ...args }: z.infer<typeof browserOp>, signal?: AbortSignal) {
+    if (tab_id) args.target_id = tab_id;
     return this.bridge(this.domainSession(session_id, "browser_bridge"), "browser", args, signal);
   }
   async desktop(p: Data, signal?: AbortSignal): Promise<Data> {
     const { session_id, ...args } = p;
     const s = this.session(session_id);
     if (args.action) { Object.assign(args, args.action); delete args.action; }
-    const write = !["capabilities", "windows", "tree"].includes(args.operation);
+    const write = !["capabilities", "windows", "tree", "wait_ui"].includes(args.operation);
     requirePermission(s, write ? "desktop_control" : "observe");
     if (write && s.displayBatch) throw new Failure("BUSY");
     if (write && s.unlock && this.unlockPending(s.unlock)) throw new Failure("UNLOCK_PENDING");
@@ -1010,11 +1062,19 @@ export class Sessions {
       if (!args.snapshot_id.startsWith(prefix)) throw new Failure("STALE_UI_SNAPSHOT");
       args.snapshot_id = args.snapshot_id.slice(prefix.length);
     }
-    const result = await s.native.request("desktop", args, 7000, signal);
+    const timeout = args.operation === "wait_ui" ? (args.timeout_ms ?? 5000) + 5000 : 7000;
+    const result = await s.native.request("desktop", args, timeout, signal);
     if (result.snapshot_id) result.snapshot_id = `${s.id}_${result.snapshot_id}`;
     return result;
   }
   async waitUI(p: Data, signal?: AbortSignal): Promise<Data> {
+    const s = this.session(p.session_id);
+    if (s.status.capabilities?.remote_wait_ui === true) {
+      const result = await this.desktop({ ...p, operation: "wait_ui",
+        timeout_ms: Math.min(p.timeout_ms ?? 5000, 15000) }, signal);
+      if (result.matched && !result.matches) result.matches = result.elements ?? [];
+      return result;
+    }
     const deadline = Date.now() + (p.timeout_ms ?? 5000);
     const normalized = (value: unknown) => p.case_sensitive ? String(value ?? "") : String(value ?? "").toLocaleLowerCase();
     let incomplete = false;

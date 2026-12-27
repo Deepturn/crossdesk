@@ -1,10 +1,12 @@
 #include "agent.h"
+#include "local_tunnel.h"
 #include "automation_protocol.h"
 #include "terminal_io.h"
 #include "video_server.h"
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <climits>
 #include <deque>
 #include <frame_image.h>
 #include <future>
@@ -93,6 +95,8 @@ struct RemoteJob {
   std::string operation;
   bool write;
   Clock::time_point deadline;
+  bool mux = false;
+  json tunnel;
 };
 struct AudioCapture {
   json id;
@@ -457,11 +461,14 @@ private:
   }
   void Tick() {
     session_.Tick();
+    if (session_.Connected()) tunnels_.Poll();
+    else tunnels_.Clear();
     PumpAudio();
     if (!action_ && session_.HasPressedInput() && Clock::now() >= input_lease_)
       session_.ReleaseInput();
     for (auto it = remote_jobs_.begin(); it != remote_jobs_.end();) {
-      auto result = session_.TakeRemoteResult(it->request);
+      auto result = it->mux ? session_.Mux().TakeResult(it->request)
+                            : session_.TakeRemoteResult(it->request);
       const char *error = !session_.Connected() ? "SESSION_CLOSED"
           : Clock::now() >= it->deadline ? "REMOTE_REQUEST_TIMEOUT" : nullptr;
       if (result || error) {
@@ -750,6 +757,32 @@ private:
     return *it;
   }
   void FinishRemote(const RemoteJob &job, const json &reply, const char *error = nullptr) {
+    if (job.mux) {
+      if (error) {
+        session_.Mux().Cancel(job.request);
+        return Error(job.id, error, job.write);
+      }
+      if (reply.contains("error") && !reply["error"].is_null()) {
+        const auto &detail = reply["error"];
+        const auto code = detail.is_object() ? detail.value("code", json{}) : detail;
+        if (code.is_string()) {
+          const auto reason = code.get<std::string>();
+          if (!reason.empty() && reason.size() <= 64 &&
+              reason.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ_") == std::string::npos)
+            return Error(job.id, reason, job.write);
+        }
+        return Error(job.id, "REMOTE_REQUEST_FAILED", job.write);
+      }
+      if (reply.value("ok", json{}) == false || !reply.contains("result") || !reply["result"].is_object())
+        return Error(job.id, "REMOTE_REQUEST_FAILED", job.write);
+      const auto &result = reply.at("result");
+      if (job.tunnel.is_object() && result.value("healthy", json{}) == true) {
+        try { return Reply(job.id, tunnels_.Open(job.tunnel)); }
+        catch (const std::invalid_argument &e) { return Error(job.id, e.what()); }
+        catch (const json::exception &) { return Error(job.id, "INVALID_ARGUMENT"); }
+      }
+      return Reply(job.id, result);
+    }
     session_.ForgetRemoteRequest(job.request);
     if (!error && reply.value("ok", json{}) != true) error = "REMOTE_REQUEST_FAILED";
     json result = error ? json{{"status", job.write ? "outcome_unknown" : "failed"},
@@ -777,7 +810,7 @@ private:
     return false;
   }
   void TrackRemote(const json &j, const json &id, uint64_t request, bool write,
-                   const std::string &operation = {}) {
+                   const std::string &operation = {}, int timeout = 5000) {
     if (!request) throw std::invalid_argument("NOT_READY");
     if (!operation.empty()) {
       auto arguments = j;
@@ -786,7 +819,7 @@ private:
       records_.push_back({operation, arguments.dump(),
           {{"status", "in_progress"}, {"operation_id", operation}}, Clock::now()});
     }
-    remote_jobs_.push_back({id, request, operation, write, Clock::now() + Ms(5000)});
+    remote_jobs_.push_back({id, request, operation, write, Clock::now() + Ms(timeout), false, {}});
   }
   const Observation &InputObservation(const json &j) {
     if (!allowed_ || paused_ || !session_.ControlEnabled())
@@ -899,6 +932,98 @@ private:
     std::fill(secret.begin(), secret.end(), '\0');
     throw std::invalid_argument("CREDENTIAL_TIMEOUT");
   }
+  void HandleMux(const json &j, const json &id, std::string method) {
+    if (!session_.Connected() || !session_.CapabilitiesReceived())
+      throw std::invalid_argument("NOT_READY");
+    if (paused_ || human_control_) throw std::invalid_argument("CONTROL_DENIED");
+    const auto caps = session_.Status().at("capabilities");
+    auto params = j;
+    params.erase("method");
+    params.erase("id");
+    json tunnel;
+    if (method == "tunnel_list") {
+      Fields(params, {});
+      return Reply(id, tunnels_.List());
+    }
+    if (method == "tunnel_close") {
+      Fields(params, {"tunnel_id"});
+      return Reply(id, tunnels_.Close(String(params, "tunnel_id")));
+    }
+    if (caps.value("agent_mux", json{}) != true) throw std::invalid_argument("UNSUPPORTED_METHOD");
+    if (remote_jobs_.size() >= 16) throw std::invalid_argument("BUSY");
+    int timeout = 10000;
+    bool write = false;
+    if (method == "tunnel_open") {
+      if (caps.value("tunnel", json{}) == false) throw std::invalid_argument("TUNNEL_DISABLED");
+      if (!params.contains("vpn_profile")) return Reply(id, tunnels_.Open(params));
+      // Check the saved profile before exposing a listener. Connection-specific
+      // OpenAck/Rst still happens separately for each accepted socket.
+      tunnel = std::move(params);
+      params = tunnel.at("vpn_profile");
+      tunnel.erase("vpn_profile");
+      method = "vpn_health";
+    }
+    if (method == "vpn_health") {
+      Fields(params, {"process_name", "check_route_cidr", "probe_host", "probe_port"});
+      Number(params, "probe_port", 1, 65535, 0);
+    } else if (method == "exec_run") {
+      Fields(params, {"command", "mode", "operation_id", "cwd", "timeout_ms"});
+      String(params, "command", 65536);
+      if (params.contains("operation_id")) String(params, "operation_id");
+      if (params.contains("cwd")) String(params, "cwd", 4096);
+      const auto mode = params.value("mode", "exec");
+      if (mode != "exec" && mode != "diagnostic") throw std::invalid_argument("INVALID_ARGUMENT");
+      params["mode"] = mode;
+      timeout = Number(params, "timeout_ms", 1, 3600000, 5000) + 5000;
+      write = true;
+    } else if (method == "fs") {
+      Fields(params, {"operation", "operation_id", "path", "start_line", "end_line",
+                      "lines", "pattern", "regex", "case_sensitive", "max_matches",
+                      "target", "replacement", "dry_run", "expected_sha256", "backup_path"});
+      auto op = String(params, "operation");
+      String(params, "path", 4096);
+      write = op == "patch" || op == "rollback";
+      if (!write && op != "read_lines" && op != "tail" && op != "grep" && op != "stat" && op != "sha256")
+        throw std::invalid_argument("INVALID_ARGUMENT");
+      if (op == "read_lines") {
+        const auto first = Number(params, "start_line", 1, INT_MAX, 1);
+        Number(params, "end_line", first, first + std::min(499, INT_MAX - first), first);
+      }
+      if (op == "tail") Number(params, "lines", 1, 1000, 100);
+      if (op == "grep") {
+        String(params, "pattern", 65536);
+        Number(params, "max_matches", 1, 200, 200);
+        Flag(params, "regex");
+        Flag(params, "case_sensitive");
+      }
+      if (op == "rollback") String(params, "backup_path", 4096);
+      if (op == "patch") {
+        String(params, "target", 65536);
+        if (!params.at("replacement").is_string()) throw std::invalid_argument("INVALID_ARGUMENT");
+        Flag(params, "dry_run");
+      }
+    } else if (method == "browser") {
+      Fields(params, {"operation", "target_id", "selector", "value", "expression", "port", "limit"});
+      Number(params, "port", 1, 65535, 0);
+      auto op = String(params, "operation");
+      write = op == "click" || op == "fill" || op == "evaluate";
+      if (!write && op != "tabs" && op != "snapshot" && op != "console" && op != "network")
+        throw std::invalid_argument("INVALID_ARGUMENT");
+      if (op == "click" || op == "fill") String(params, "selector", 65536);
+      if (op == "fill" && !params.at("value").is_string()) throw std::invalid_argument("INVALID_ARGUMENT");
+      if (op == "evaluate") String(params, "expression", 65536);
+    } else {
+      Fields(params, {"operation_id", "job_id", "offset", "limit"});
+      if (params.contains("job_id") == params.contains("operation_id"))
+        throw std::invalid_argument("INVALID_ARGUMENT");
+      String(params, params.contains("job_id") ? "job_id" : "operation_id");
+      Sequence(params, "offset");
+      Number(params, "limit", 1, 65536, 65536);
+      write = method == "exec_cancel";
+    }
+    auto request = session_.Mux().RpcCall(method, params, timeout);
+    remote_jobs_.push_back({id, request, {}, write, Clock::now() + Ms(timeout), true, std::move(tunnel)});
+  }
   bool Handle(const json &j) {
     json id = nullptr;
     try {
@@ -980,11 +1105,20 @@ private:
         if (human_control_) throw std::invalid_argument("HUMAN_CONTROL_ACTIVE");
         FinishAction("CANCELLED");
         session_.ReleaseInput();
+      } else if (method == "exec_run" || method == "exec_status" || method == "exec_output" ||
+                 method == "exec_cancel" || method == "fs" || method == "tunnel_open" ||
+                 method == "tunnel_close" || method == "tunnel_list" || method == "vpn_health" ||
+                 method == "browser") {
+        HandleMux(j, id, method);
+        return false;
       } else if (method == "desktop") {
         Fields(j, {"id", "method", "operation", "operation_id", "pid", "max_nodes", "max_depth",
-                   "snapshot_id", "element_id", "application", "url", "value"});
+                   "snapshot_id", "element_id", "application", "url", "value", "focused_only",
+                   "role_filter", "text_contains", "window_title_contains", "scope", "text",
+                   "role", "condition", "case_sensitive", "timeout_ms"});
         const auto command = String(j, "operation", 16);
-        const bool write = command != "capabilities" && command != "windows" && command != "tree";
+        const bool wait = command == "wait_ui";
+        const bool write = !wait && command != "capabilities" && command != "windows" && command != "tree";
         if (write && command != "activate" && command != "press" && command != "focus" &&
             command != "set_value" && command != "launch" && command != "open_url")
           throw std::invalid_argument("INVALID_ARGUMENT");
@@ -997,7 +1131,8 @@ private:
         if (remote_jobs_.size() >= 16) throw std::invalid_argument("BUSY");
         auto arguments = j;
         arguments.erase("id"); arguments.erase("method"); arguments.erase("operation_id");
-        TrackRemote(j, id, session_.RequestRemote("desktop", arguments), write, operation);
+        int timeout = wait ? Number(j, "timeout_ms", 0, 15000, 5000) + 3000 : 5000;
+        TrackRemote(j, id, session_.RequestRemote("desktop", arguments), write, operation, timeout);
         return false;
       } else if (method == "system") {
         Fields(j, {"id", "method", "command", "operation_id"});
@@ -1129,6 +1264,7 @@ private:
           paused_ = true;
           FinishAction("USER_PAUSED");
           CancelRemoteJobs("USER_PAUSED");
+          tunnels_.Clear();
           session_.ReleaseInput();
           human_control_ = operation == "take_over";
           human_owner_ = owner;
@@ -1304,6 +1440,7 @@ private:
     return false;
   }
   ControllerSession session_;
+  LocalTunnels tunnels_{session_.Mux()};
   Responses output_;
   SessionOptions options_;
   std::string decode_path_ = "browser", decoder_ = "auto";
