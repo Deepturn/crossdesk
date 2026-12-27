@@ -38,6 +38,11 @@ AgentRuntimeConfig AgentOptions() {
   try {
     const auto diag = agent_detail::Environment("CROSSDESK_AGENT_ALLOW_DIAG");
     config.allow_diag = diag == "1" || diag == "true";
+    const auto tunnel = agent_detail::Environment("CROSSDESK_AGENT_ALLOW_TUNNEL");
+    config.allow_tunnel = tunnel == "1" || tunnel == "true";
+    agent_detail::ParseTunnelOptions(config,
+        agent_detail::Environment("CROSSDESK_AGENT_TUNNEL_ALLOWLIST"),
+        agent_detail::Environment("CROSSDESK_AGENT_VIRTUAL_HOSTS"));
     config.audit_log_path = agent_detail::Environment("CROSSDESK_AGENT_AUDIT_LOG");
     const auto files = agent_detail::Environment("CROSSDESK_AGENT_DIAGNOSTIC_FILES");
     if (!files.empty()) nlohmann::json::parse(files).get_to(config.diagnostic_files);
@@ -45,7 +50,7 @@ AgentRuntimeConfig AgentOptions() {
     if (!profile.empty()) config.vpn_profile = agent_detail::ParseProfile(nlohmann::json::parse(profile));
     agent_detail::ValidateConfig(config);
   } catch (...) {
-    LOG_WARN("Invalid agent settings, diagnostics disabled");
+    LOG_WARN("Invalid agent settings, diagnostics and tunneling disabled");
     return {};
   }
   return config;
@@ -103,6 +108,7 @@ GuiRuntime::GuiRuntime()
         });
       },
       [this](const std::string& id) -> uint64_t {
+        if (!IsAuthorizedController(id)) return 0;
         std::shared_lock lock(connection_status_mutex_);
         auto it = controller_history_.find(id);
         return it == controller_history_.end() ? 0 : it->second.generation;

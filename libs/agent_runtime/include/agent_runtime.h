@@ -13,7 +13,13 @@
 
 #include <nlohmann/json_fwd.hpp>
 
+struct sockaddr;
+
 namespace crossdesk {
+
+namespace mux {
+struct Frame;
+}
 
 struct AgentRuntimeConfig {
   bool allow_diag = false;
@@ -36,6 +42,8 @@ struct AgentRuntimeConfig {
   // Absolute directory grants. Writing is opt-in and independent of execution.
   std::vector<std::string> fs_roots;
   std::vector<std::string> fs_write_roots;
+  // In-process loopback fixtures only. Never read this from user configuration.
+  bool allow_loopback_egress = false;
 };
 
 using SendMuxFrameFn = std::function<int(const std::string&, const std::string&)>;
@@ -84,7 +92,49 @@ inline std::string Utf8String(const std::filesystem::path& path) {
 }
 std::string Environment(const char* name);
 AgentRuntimeConfig::VpnProfile ParseProfile(const Json& value);
+void ParseTunnelOptions(AgentRuntimeConfig& config, const Json& rules, const Json& hosts);
 AgentRuntimeConfig ValidateConfig(AgentRuntimeConfig config);
+
+class TunnelPolicy {
+ public:
+  explicit TunnelPolicy(const AgentRuntimeConfig& config);
+  // Empty on denial. Only a matched name may be translated to a local IP.
+  std::string Target(const std::string& host, int port) const;
+  bool AllowsAddress(const sockaddr& address) const;
+
+ private:
+  struct Rule {
+    std::string name;
+    uint32_t network = 0, mask = 0;
+    int port = 0;
+  };
+  std::vector<Rule> rules_;
+  std::map<std::string, std::string> hosts_;
+  bool loopback_;
+};
+
+struct TunnelPeer {
+  TunnelPeer(std::string id, uint64_t generation);
+  const std::string peer;
+  const uint64_t epoch;
+  std::atomic<bool> cancelled{false};
+};
+
+class TunnelEgress {
+ public:
+  using Peer = std::shared_ptr<TunnelPeer>;
+  using AuditFn = std::function<void(const std::string&, Json)>;
+  TunnelEgress(const AgentRuntimeConfig& config, SendMuxFrameFn send, QueuedBytesFn queued,
+               AgentRuntime::SessionEpochFn epoch, AuditFn audit);
+  ~TunnelEgress();
+  void Submit(const Peer& peer, mux::Frame frame);
+  Json List(const Peer& peer);
+
+ private:
+  struct State;
+  std::unique_ptr<State> state_;
+};
+
 Json DiagnosticFiles(const AgentRuntimeConfig& config, const Json& params,
                      const std::atomic<bool>& cancelled);
 Json VpnHealth(const AgentRuntimeConfig::VpnProfile& profile, const Json& params);
