@@ -33,6 +33,9 @@ struct AgentRuntimeConfig {
   int browser_cdp_port = 9222;
   // Public diagnostic name -> administrator-selected local file.
   std::map<std::string, std::string> diagnostic_files;
+  // Absolute directory grants. Writing is opt-in and independent of execution.
+  std::vector<std::string> fs_roots;
+  std::vector<std::string> fs_write_roots;
 };
 
 using SendMuxFrameFn = std::function<int(const std::string&, const std::string&)>;
@@ -75,9 +78,13 @@ inline std::filesystem::path Utf8Path(const std::string& value) {
   return std::filesystem::u8path(value);
 #endif
 }
+inline std::string Utf8String(const std::filesystem::path& path) {
+  const auto bytes = path.u8string();
+  return {bytes.begin(), bytes.end()};
+}
 std::string Environment(const char* name);
 AgentRuntimeConfig::VpnProfile ParseProfile(const Json& value);
-void ValidateConfig(const AgentRuntimeConfig& config);
+AgentRuntimeConfig ValidateConfig(AgentRuntimeConfig config);
 Json DiagnosticFiles(const AgentRuntimeConfig& config, const Json& params,
                      const std::atomic<bool>& cancelled);
 Json VpnHealth(const AgentRuntimeConfig::VpnProfile& profile, const Json& params);

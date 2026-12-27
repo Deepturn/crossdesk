@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
@@ -269,7 +270,7 @@ void TestFiles(const fs::path& dir) {
                              {"lines", lines.string()}, {"missing", (dir / "missing").string()}};
   Transport t(config);
   Denied(t.Call("fs", {{"operation", "stat"}, {"path", "../small"}}), "PATH_NOT_ALLOWLISTED");
-  Denied(t.Call("fs", {{"operation", "patch"}, {"path", "small"}}), "EXEC_DISABLED");
+  Denied(t.Call("fs", {{"operation", "patch"}, {"path", "small"}}), "WRITE_DISABLED");
   Check(t.Result("fs", {{"operation", "stat"}, {"path", "small"}}).at("size") == 3, "stat");
   Check(!t.Result("fs", {{"operation", "stat"}, {"path", "missing"}}).at("exists"), "missing");
   Check(t.Result("fs", {{"operation", "sha256"}, {"path", "small"}}).at("sha256") ==
@@ -279,6 +280,10 @@ void TestFiles(const fs::path& dir) {
   auto us = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
   Check(tail.at("text") == "first\nlast line\n" && us < 100000, "500 MiB tail");
   std::cout << "500 MiB sparse tail: " << us << " us\n";
+  AgentRuntimeConfig large_config;
+  large_config.fs_write_roots = {dir.string()};
+  Denied(Transport(large_config).Call("fs", {{"operation", "patch"}, {"path", big.string()},
+      {"target", "first"}, {"replacement", "second"}}), "FILE_TOO_LARGE");
   Check(t.Result("fs", {{"operation", "tail"}, {"path", "lines"}, {"lines", 1}}).at("text") ==
         "last", "unterminated tail");
   Check(t.Result("fs", {{"operation", "read_lines"}, {"path", "lines"}, {"start_line", 2},
@@ -301,6 +306,168 @@ void TestFiles(const fs::path& dir) {
   try { Transport unsafe(config); } catch (const std::invalid_argument&) { rejected = true; }
   Check(rejected, "non-loopback CDP");
 }
+
+std::string Contents(const fs::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  Check(bool(in), "open test file");
+  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+void TestRootValidation(const fs::path& dir) {
+  for (auto member : {&AgentRuntimeConfig::fs_roots, &AgentRuntimeConfig::fs_write_roots}) {
+    AgentRuntimeConfig config;
+    for (const auto& bad : {std::string{}, std::string("relative"), dir.root_path().string(),
+                            (dir.root_path() / "child" / "..").string(), dir.string() + '\0'}) {
+      config.*member = {bad};
+      bool rejected = false;
+      try { agent_detail::ValidateConfig(config); }
+      catch (const std::invalid_argument&) { rejected = true; }
+      Check(rejected, "unsafe filesystem root");
+    }
+    config.*member = {(dir.root_path() / "tmp").string()};
+    agent_detail::ValidateConfig(config);
+  }
+}
+
+void TestRootFiles(const fs::path& dir) {
+  const auto root = dir / "root";
+  const auto other = dir / "root_other";
+  fs::create_directories(root / "nested");
+  fs::create_directories(other);
+  const auto file = root / "nested" / "config";
+  const auto outside = other / "config";
+  const std::string before = "flag=old\r\nsame\nsame\nlast";
+  const std::string after = "flag=new\r\nsame\nsame\nlast";
+  const std::string original_hash = "533e0c123b146b11cdf391d435b0f78aba6ff23517dd390653bcb9a7afb4ad6c";
+  const std::string edited_hash = "7f452e1109696144df3f5f481cafd0b4216ba410d46b096b69bf229ed4fd0cbd";
+  std::ofstream(file, std::ios::binary) << before;
+  std::ofstream(outside, std::ios::binary) << before;
+  const auto path = file.string();
+  AgentRuntimeConfig config;
+  config.fs_roots = {(root / "").string()};
+  config.diagnostic_files = {{"published", outside.string()}, {"settings", path}};
+  Json patch{{"operation", "patch"}, {"path", path}, {"target", "old"}, {"replacement", "new"}};
+  Json stat{{"operation", "stat"}, {"path", path}};
+  {
+    Transport off(config);
+    Denied(off.Call("fs", stat), "DIAG_DISABLED");
+    Denied(off.Call("fs", patch), "WRITE_DISABLED");
+  }
+  config.allow_diag = true;
+  Transport read(config);
+  Check(read.Result("fs", stat).at("size") == before.size(), "root stat");
+  Check(read.Result("fs", {{"operation", "stat"}, {"path", root.string()}}).at("is_dir"), "root directory");
+  Check(read.Result("fs", {{"operation", "read_lines"}, {"path", path}, {"end_line", 1}})
+        .at("text") == "flag=old\r\n", "root read");
+  Check(read.Result("fs", {{"operation", "tail"}, {"path", path}, {"lines", 1}})
+        .at("text") == "last", "root tail");
+  Check(read.Result("fs", {{"operation", "grep"}, {"path", path}, {"pattern", "same"}})
+        .at("matches_found") == 2, "root grep");
+  const Json hash{{"operation", "sha256"}, {"path", path}};
+  Check(read.Result("fs", hash).at("sha256") == original_hash, "root sha256");
+  Check(read.Result("fs", {{"operation", "stat"}, {"path", "published"}}).at("exists"),
+        "alias outside read roots");
+  Denied(read.Call("fs", patch), "WRITE_DISABLED");
+  Denied(read.Call("fs", {{"operation", "rollback"}, {"path", path}}), "WRITE_DISABLED");
+
+  config.fs_write_roots = {root.string()};
+  Transport edit(config);
+  for (const auto& bad : {outside.string(), (root / ".." / "root" / "nested" / "config").string(),
+                          (root / ".." / "root_other" / "config").string(), path + '\0', std::string("config")}) {
+    Denied(edit.Call("fs", {{"operation", "stat"}, {"path", bad}}), "PATH_NOT_ALLOWLISTED");
+    Denied(edit.Call("fs", {{"operation", "patch"}, {"path", bad}}), "PATH_NOT_ALLOWLISTED");
+  }
+  Denied(edit.Call("fs", {{"operation", "patch"}, {"path", "published"}}), "PATH_NOT_ALLOWLISTED");
+  std::error_code ec;
+  fs::create_symlink(outside, root / "escape", ec);
+#ifdef _WIN32
+  // Windows may require Developer Mode or a privilege to create links.
+  if (!ec)
+#endif
+  {
+    Check(!ec, "file symlink");
+    fs::create_directory_symlink(other, root / "redirect");
+    fs::create_directory_symlink(root, other / "back");
+    fs::create_symlink(file, root / "local-link");
+    fs::create_symlink(file, path + ".bak.link");
+    for (auto link : {root / "escape", root / "redirect" / "config",
+                      root / "redirect" / "back" / "nested" / "config"}) {
+      Denied(edit.Call("fs", {{"operation", "stat"}, {"path", link.string()}}), "PATH_NOT_ALLOWLISTED");
+      Denied(edit.Call("fs", {{"operation", "patch"}, {"path", link.string()}}), "PATH_NOT_ALLOWLISTED");
+    }
+    Denied(edit.Call("fs", {{"operation", "patch"}, {"path", (root / "local-link").string()}}),
+           "PATH_NOT_ALLOWLISTED");
+    Denied(edit.Call("fs", {{"operation", "rollback"}, {"path", path},
+                             {"backup_path", path + ".bak.link"}}), "PATH_NOT_ALLOWLISTED");
+
+    const auto grant = dir / "grant";
+    fs::create_directory_symlink(root, grant);
+    AgentRuntimeConfig pinned;
+    pinned.allow_diag = true;
+    pinned.fs_roots = pinned.fs_write_roots = {grant.string()};
+    Transport fixed(pinned);
+    Check(fixed.Result("fs", {{"operation", "stat"}, {"path", (grant / "nested" / "config").string()}})
+          .at("exists"), "canonical root alias");
+    fs::rename(grant, dir / "previous-grant");
+    fs::create_directory_symlink(other, grant);
+    for (auto op : {"stat", "patch"})
+      Denied(fixed.Call("fs", {{"operation", op}, {"path", (grant / "config").string()}}),
+             "PATH_NOT_ALLOWLISTED");
+  }
+  auto invalid = patch;
+  invalid["target"] = "";
+  Denied(edit.Call("fs", invalid), "INVALID_ARGUMENT");
+  invalid["target"] = "same";
+  Denied(edit.Call("fs", invalid), "TARGET_NOT_UNIQUE");
+  invalid["target"] = "absent";
+  Denied(edit.Call("fs", invalid), "TARGET_NOT_FOUND");
+  invalid = patch;
+  invalid["dry_run"] = "false";
+  Denied(edit.Call("fs", invalid), "INVALID_ARGUMENT");
+
+  auto count = [&] {
+    return std::distance(fs::directory_iterator(file.parent_path()), fs::directory_iterator{});
+  };
+  const auto initial = count();
+  auto preview = patch;
+  preview["dry_run"] = true;
+  auto dry = edit.Result("fs", preview);
+  auto diff = dry.at("diff").get<std::string>();
+  Check(dry.at("dry_run") && !dry.at("applied") && dry.at("matches") == 1 &&
+        dry.at("sha256_before") == original_hash && diff.find("-flag=old") != std::string::npos &&
+        diff.find("+flag=new") != std::string::npos && Contents(file) == before && count() == initial,
+        "dry run changed files or returned wrong preview");
+
+  // A hard link continues to see the previous inode only for a replacement.
+  const auto old = root / "old";
+  fs::create_hard_link(file, old);
+  patch["path"] = "settings";
+  auto applied = edit.Result("fs", patch);
+  const auto backup = applied.at("backup_path").get<std::string>();
+  Check(!applied.at("dry_run") && applied.at("applied") && applied.at("diff") == diff &&
+        applied.at("sha256_before") == original_hash && applied.at("sha256_after") == edited_hash &&
+        edit.Result("fs", hash).at("sha256") == edited_hash && Contents(file) == after &&
+        Contents(old) == before && backup.rfind(path + ".bak.", 0) == 0 &&
+        Contents(backup) == before && count() == initial + 1, "atomic patch and backup");
+
+  config.fs_write_roots.push_back(other.string());
+  config.allow_diag = false;
+  config.fs_roots.clear();
+  Transport write_only(config);
+  Denied(write_only.Call("fs", stat), "DIAG_DISABLED");
+  Json rollback{{"operation", "rollback"}, {"path", path}, {"backup_path", backup}};
+  for (const auto& bad : {outside.string() + ".bak.1", old.string(), path + ".bak.link/../config"}) {
+    auto wrong = rollback;
+    wrong["backup_path"] = bad;
+    Denied(write_only.Call("fs", wrong), "PATH_NOT_ALLOWLISTED");
+  }
+  Check(Contents(file) == after && Contents(outside) == before, "rejected write changed contents");
+  auto restored = write_only.Result("fs", rollback);
+  Check(restored.at("rolled_back") && restored.at("path") == path &&
+        restored.at("sha256") == original_hash && read.Result("fs", hash).at("sha256") == original_hash &&
+        Contents(file) == before && Contents(backup) == before && count() == initial + 1, "rollback");
+  Check(write_only.Result("fs", preview).at("dry_run"), "write roots independent of diagnostics");
+}
 }  // namespace
 
 int main() {
@@ -310,6 +477,8 @@ int main() {
     TestDiagnostics(tmp.dir / "audit.jsonl");
     TestLocalProbe();
     TestFiles(tmp.dir);
+    TestRootValidation(tmp.dir);
+    TestRootFiles(tmp.dir);
     std::cout << "agent runtime tests passed\n";
   } catch (const std::exception& error) {
     std::cerr << "test failure: " << error.what() << '\n';

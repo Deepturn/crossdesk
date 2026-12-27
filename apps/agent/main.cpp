@@ -51,7 +51,7 @@ namespace fs = std::filesystem;
 volatile std::sig_atomic_t interrupted = 0;
 void Interrupt(int) { interrupted = 1; }
 
-constexpr char kHelp[] = R"(crossdesk-agent 0.2.0 | read-only diagnostic peer
+constexpr char kHelp[] = R"(crossdesk-agent 0.2.0 | diagnostic peer
 Usage: crossdesk-agent --server HOST --password-file PATH [options]
   --config JSON_FILE       JSON object with snake_case option names
   --server HOST            Self-hosted WSS signaling endpoint
@@ -62,6 +62,9 @@ Usage: crossdesk-agent --server HOST --password-file PATH [options]
   --turn-mode auto|udp|tcp TURN policy (default auto)
   --state-dir PATH         Private identity directory (default .crossdesk-agent)
   --allow-diag             Enable fixed read-only diagnostics and published logs
+  --fs-roots CSV           Absolute read directories (requires --allow-diag)
+  --fs-write-roots CSV     Absolute patch/rollback directories (disabled by default)
+                           JSON keys fs_roots and fs_write_roots take string arrays
   --audit-log PATH         JSONL audit path (default STATE_DIR/audit.jsonl)
   --vpn-profile JSON       Local fixed VPN health checks
   --help                   Show this help
@@ -102,7 +105,7 @@ Options ParseOptions(int argc, char** argv) {
     if (name == "allow_diag") { overrides[name] = true; continue; }
     if (name == "allow_exec" || name == "allow_tunnel" || name == "allow_browser" ||
         name == "allowlist" || name == "virtual_hosts" || name == "cdp_port")
-      throw std::runtime_error("This peer supports read-only diagnostics only");
+      throw std::runtime_error("This mode is unavailable");
     Require(++i < argc, "Missing option value");
     std::string value = argv[i];
     if (name == "config") {
@@ -118,6 +121,16 @@ Options ParseOptions(int argc, char** argv) {
       overrides[name] = number;
     } else if (name == "vpn_profile") {
       overrides[name] = Json::parse(value);
+    } else if (name == "fs_roots" || name == "fs_write_roots") {
+      Json roots = Json::array();
+      size_t start = 0;
+      for (;;) {
+        const auto comma = value.find(',', start);
+        roots.push_back(value.substr(start, comma - start));
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+      }
+      overrides[name] = std::move(roots);
     } else {
       overrides[name] = value;
     }
@@ -125,7 +138,8 @@ Options ParseOptions(int argc, char** argv) {
   config.update(overrides);
   const std::set<std::string> keys{"server", "port", "password", "password_env",
       "password_file", "turn_mode", "state_dir", "allow_diag", "audit_log",
-      "vpn_profile", "diagnostic_files", "allow_exec", "allow_browser", "allow_tunnel"};
+      "vpn_profile", "diagnostic_files", "fs_roots", "fs_write_roots",
+      "allow_exec", "allow_browser", "allow_tunnel"};
   for (auto it = config.begin(); it != config.end(); ++it)
     Require(keys.count(it.key()) != 0, "Unknown option or configuration key");
   Options result;
@@ -164,8 +178,9 @@ Options ParseOptions(int argc, char** argv) {
   options.allow_browser = config.value("allow_browser", false);
   options.allow_tunnel = config.value("allow_tunnel", false);
   if (config.contains("diagnostic_files")) config.at("diagnostic_files").get_to(options.diagnostic_files);
-  const auto audit = (result.dir / "audit.jsonl").u8string();
-  options.audit_log_path = config.value("audit_log", std::string(audit.begin(), audit.end()));
+  options.fs_roots = config.value("fs_roots", std::vector<std::string>{});
+  options.fs_write_roots = config.value("fs_write_roots", std::vector<std::string>{});
+  options.audit_log_path = config.value("audit_log", agent_detail::Utf8String(result.dir / "audit.jsonl"));
   if (config.contains("vpn_profile"))
     options.vpn_profile = agent_detail::ParseProfile(config.at("vpn_profile"));
   agent_detail::ValidateConfig(options);

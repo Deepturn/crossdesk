@@ -28,12 +28,26 @@ AgentRuntimeConfig::VpnProfile ParseProfile(const Json& value) {
           value.value("probe_host", ""), static_cast<int>(port)};
 }
 
-void ValidateConfig(const AgentRuntimeConfig& config) {
+AgentRuntimeConfig ValidateConfig(AgentRuntimeConfig config) {
   if (config.browser_cdp_host != "127.0.0.1" ||
       config.browser_cdp_port < 1 || config.browser_cdp_port > 65535)
     throw std::invalid_argument("Invalid loopback CDP endpoint");
   if (config.allow_exec || config.allow_tunnel || config.allow_browser)
-    throw std::invalid_argument("Only read-only diagnostics are supported");
+    throw std::invalid_argument("Execution, tunnels and browser access are unavailable");
+  // Pin the administrator's grant at startup. Re-resolving a replaced root
+  // symlink on each request could silently grant a different directory.
+  for (auto* roots : {&config.fs_roots, &config.fs_write_roots}) {
+    for (auto& entry : *roots) {
+      if (entry.empty() || entry.find('\0') != std::string::npos || !Utf8Path(entry).is_absolute())
+        throw std::invalid_argument("Expected an absolute filesystem directory");
+      std::error_code ec;
+      auto root = std::filesystem::weakly_canonical(Utf8Path(entry), ec);
+      if (ec || !root.is_absolute() || root == root.root_path())
+        throw std::invalid_argument("Invalid or overly broad filesystem root");
+      if (!root.has_filename()) root = root.parent_path();
+      entry = Utf8String(root);
+    }
+  }
   for (const auto& [alias, path] : config.diagnostic_files) {
     if (alias.empty() || alias.size() > 128 || alias == "." || alias == ".." ||
         alias.find_first_of("/\\:") != std::string::npos ||
@@ -46,5 +60,6 @@ void ValidateConfig(const AgentRuntimeConfig& config) {
       profile.probe_port < 0 || profile.probe_port > 65535 ||
       profile.probe_host.find('\0') != std::string::npos)
     throw std::invalid_argument("Invalid VPN probe");
+  return config;
 }
 }  // namespace crossdesk::agent_detail

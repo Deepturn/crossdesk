@@ -76,9 +76,8 @@ struct AgentRuntime::Impl {
 
   Impl(AgentRuntimeConfig options, SendMuxFrameFn transmit, QueuedBytesFn backlog,
        SessionEpochFn generation)
-      : config(std::move(options)), send(std::move(transmit)), queued(std::move(backlog)),
-        epoch(std::move(generation)) {
-    agent_detail::ValidateConfig(config);
+      : config(agent_detail::ValidateConfig(std::move(options))), send(std::move(transmit)),
+        queued(std::move(backlog)), epoch(std::move(generation)) {
     if (!send || !queued) throw std::invalid_argument("Missing agent transport");
     try {
       if (config.allow_diag) jobs = std::make_unique<agent_detail::DiagnosticJobs>();
@@ -218,9 +217,7 @@ struct AgentRuntime::Impl {
     if (method == "browser") throw Error{"BROWSER_DISABLED"};
     if (method == "exec_run" && params.value("mode", "") == "exec")
       throw Error{"EXEC_DISABLED"};
-    if (method == "fs" && (params.value("operation", "") == "patch" ||
-                           params.value("operation", "") == "rollback"))
-      throw Error{"EXEC_DISABLED"};
+    if (method == "fs") return agent_detail::DiagnosticFiles(config, params, session.cancelled);
     if (!config.allow_diag) throw Error{"DIAG_DISABLED"};
     if (method == "tunnel_list") {
       Json entries = Json::array();
@@ -229,7 +226,6 @@ struct AgentRuntime::Impl {
         if (row["peer_id"] == session.peer && row["action"] == "open") entries.push_back(row);
       return {{"streams", Json::array()}, {"audit", std::move(entries)}};
     }
-    if (method == "fs") return agent_detail::DiagnosticFiles(config, params, session.cancelled);
     if (method == "vpn_health") return agent_detail::VpnHealth(config.vpn_profile, params);
     return jobs->Request(session.peer, method, params);
   }
